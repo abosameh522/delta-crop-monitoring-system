@@ -116,7 +116,7 @@ flowchart TD
 | Bronze | 2,027 downloaded assets: Sentinel-2 COGs (B04, B08, SCL) and weather JSON, plus a ledger | 30.7 GB (25.81 GB for 2019–2023 + 4.9 GB for 2024) | `bronze/<product>/year=/month=/` |
 | Silver | 352 dates of per-cell NDVI, masked share, status, orbit mix; `cells.parquet` (239,304 cells) | 84,235,008 quality-checked rows | `silver/ndvi/year=/month=/` |
 | Gold | `weekly_ndvi`, `ndvi_anomaly`, `weekly_weather` | 28,716,480 rows per cell table, 120 weather rows | `gold/<table>/year=/` |
-| Artifacts | Phase 7 metrics, dataset, the frozen 2024 prediction dump | 626 MB dataset, 29.6 MB predictions | `artifacts/phase7|8/` |
+| Artifacts | Phase 7 metrics, dataset, the frozen 2024 prediction dump | 626 MB dataset, 29.6 MB predictions | `artifacts/phase7/`, `artifacts/phase8/` |
 
 The 100 m grid, the cropland mask, the weekly `ok` rule and the anomaly construction are documented
 in [`PROJECT.md`](PROJECT.md) §3. Two implementation details worth knowing:
@@ -139,7 +139,7 @@ in [`PROJECT.md`](PROJECT.md) §3. Two implementation details worth knowing:
 | Modeling | XGBoost | Stress models with hand-built logistic baselines and per-campaign frozen bars |
 | Serving | Streamlit + Plotly | Read-only dashboard over the Gold layer |
 | Packaging | Docker, Docker Compose | Prefect server, orchestrator, and a separate dashboard stage |
-| Tooling | uv, pytest | Reproducible envs and 231 tests passing on a fresh clone |
+| Tooling | uv, pytest, Ruff | Reproducible envs, static analysis, and 235 tests passing on a fresh clone |
 
 ## Design decisions and trade-offs
 
@@ -205,9 +205,9 @@ uv pip install -e ".[dev,dashboard]"
 pytest -q
 ```
 
-Expected on a fresh clone: **231 passed, 9 skipped, 2 deselected** — no network and no data lake
+Expected on a fresh clone: **235 passed, 10 skipped, 2 deselected** — no network and no data lake
 needed; tests that need the real lake skip with a reason. On a machine with the lake and artifacts
-the default suite is **240 passed, 2 deselected**; the two slow, data-dependent tests are
+the default suite is **245 passed, 2 deselected**; the two slow, data-dependent tests are
 `pytest -q -m slow`. The prediction-dump and dashboard tests skip on a fresh clone — see
 [Run the dashboard](#run-the-dashboard).
 
@@ -430,6 +430,7 @@ for the claims, in [`docs/limitations.md`](docs/limitations.md).
 │   ├── models/            # dataset, baselines, training, prediction dump
 │   └── dashboard/         # Streamlit app, views, read-only loaders
 ├── tests/                 # pytest suite
+├── Makefile               # test, lint, and demo shortcuts
 ├── Dockerfile             # runtime | dashboard | test stages
 └── docker-compose.yml     # Prefect server + orchestrator (+ dashboard profile)
 ```
