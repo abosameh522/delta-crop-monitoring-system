@@ -7,7 +7,6 @@ import sys
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date, timedelta
-from pathlib import Path
 
 import duckdb
 import numpy as np
@@ -79,15 +78,24 @@ def test_corruption_fails_and_persists_report(tiny_silver, corruption, check):
     elif corruption == "no_date":
         pq.write_table(table.drop(["date"]), path)
     else:
-        if corruption == "ndvi": rows[0]["ndvi"] = 1.01
-        if corruption == "nan": rows[0]["ndvi"] = float("nan")
-        if corruption == "duplicate": rows[1]["cell_id"] = 1
-        if corruption == "rows": rows = rows[:1]
-        if corruption == "pixels": rows[0]["valid_pixels"] = 101
-        if corruption == "date": rows[0]["date"] += timedelta(days=1)
-        if corruption == "foreign": rows[0]["cell_id"] = 999
-        if corruption == "required": rows[0]["valid_pixels"] = None
-        if corruption == "empty": rows = []
+        if corruption == "ndvi":
+            rows[0]["ndvi"] = 1.01
+        if corruption == "nan":
+            rows[0]["ndvi"] = float("nan")
+        if corruption == "duplicate":
+            rows[1]["cell_id"] = 1
+        if corruption == "rows":
+            rows = rows[:1]
+        if corruption == "pixels":
+            rows[0]["valid_pixels"] = 101
+        if corruption == "date":
+            rows[0]["date"] += timedelta(days=1)
+        if corruption == "foreign":
+            rows[0]["cell_id"] = 999
+        if corruption == "required":
+            rows[0]["valid_pixels"] = None
+        if corruption == "empty":
+            rows = []
         pq.write_table(pa.Table.from_pylist(rows, schema=EXPECTED_SCHEMA), path)
     with pytest.raises(QualityFailure, match=check):
         run_quality(root, config)
@@ -166,7 +174,8 @@ def test_dn_floor_audit_reports_count_transitions():
 
 def test_cli_critical_failure_has_nonzero_exit(tiny_silver):
     root,_,path=tiny_silver
-    rows=pq.ParquetFile(path).read().to_pylist();rows[0]["ndvi"]=1.25
+    rows = pq.ParquetFile(path).read().to_pylist()
+    rows[0]["ndvi"] = 1.25
     pq.write_table(pa.Table.from_pylist(rows,schema=EXPECTED_SCHEMA),path)
     result=subprocess.run([sys.executable,"-m","delta_crops.quality.cli","--data-dir",str(root)],
                           capture_output=True,text=True)

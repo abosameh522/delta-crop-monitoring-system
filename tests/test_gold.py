@@ -14,7 +14,6 @@ import pyarrow.parquet as pq
 import pytest
 
 from delta_crops.config import Config, load_config
-from delta_crops.gold import weather as gold_weather
 from delta_crops.gold.anomaly import build_anomaly
 from delta_crops.gold.as_of import (
     complete_years,

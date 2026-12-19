@@ -29,5 +29,8 @@ jobs:
       - name: Install project and test dependencies
         run: uv pip install --python .venv/bin/python ".[dev,dashboard]"
 
+      - name: Lint with ruff
+        run: .venv/bin/ruff check src tests
+
       - name: Run the default test suite
         run: .venv/bin/python -m pytest -q

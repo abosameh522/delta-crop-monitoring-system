@@ -7,12 +7,23 @@ from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
+import rasterio
 from pystac import Item
+from rasterio.errors import CRSError, RasterioIOError
 
+from delta_crops.config import load_config
+from delta_crops.errors import AssetFailure
 from delta_crops.ingestion import bronze, weather
-from delta_crops.ingestion.earth_search import build_search_params, expected_assets, scene_from_item, select_best
+from delta_crops.ingestion.earth_search import (
+    Scene,
+    build_search_params,
+    expected_assets,
+    scene_from_item,
+    select_best,
+)
 from delta_crops.ingestion.raster import nodata_pct
 
 
@@ -244,14 +255,6 @@ def _days(start: date, end: date):
 
 
 # ─── Phase 6a step 7: official RasterioIOError retry, no broad wrapping ───
-
-import numpy as np
-import rasterio
-from rasterio.errors import CRSError, RasterioIOError
-
-from delta_crops.config import load_config
-from delta_crops.errors import AssetFailure
-from delta_crops.ingestion.earth_search import Scene
 
 CONFIG = load_config()
 

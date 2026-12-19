@@ -198,7 +198,7 @@ are needed for the default path (Earth Search and Open-Meteo are open).
 
 ```bash
 git clone https://github.com/abosameh522/delta-crop-monitoring-system
-cd delta-crops
+cd delta-crop-monitoring-system
 uv venv --python 3.12 .venv
 source .venv/bin/activate
 uv pip install -e ".[dev,dashboard]"
