@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 from delta_crops.config import Config, data_dir, load_config
 from delta_crops.transform import bronze_reader, cells, silver, weather
 from delta_crops.transform.grid import PIXELS_PER_CELL, load_or_build
-from delta_crops.errors import SilverDateFailure, to_exit_code, TransientFailure
+from delta_crops.errors import SilverDateFailure, TransientFailure
 
 
 def _select_dates(command: str, args: argparse.Namespace, ledger: dict) -> list[date]:
@@ -171,7 +171,6 @@ def cmd_scl(args: argparse.Namespace, config: Config, root: Path) -> int:
 
 def cmd_stable(args: argparse.Namespace, config: Config, root: Path) -> int:
     """Survey candidate cross-era stable targets without freezing anything."""
-    from delta_crops.transform.grid import make_grid
     from delta_crops.transform.stability import survey
 
     grid, keep, pixels = load_or_build(config.bbox, root / "silver" / "_cache")

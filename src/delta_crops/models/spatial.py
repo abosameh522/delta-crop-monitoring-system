@@ -13,6 +13,7 @@ tests new locations *with known history*, not a location with no history.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np

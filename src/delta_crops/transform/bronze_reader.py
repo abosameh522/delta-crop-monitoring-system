@@ -17,7 +17,6 @@ import numpy as np
 import rasterio
 from rasterio.enums import Resampling
 from rasterio.warp import reproject
-from rasterio.warp import reproject
 
 from delta_crops.config import BBox
 from delta_crops.ingestion.bronze import read_records

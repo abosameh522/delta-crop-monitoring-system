@@ -458,7 +458,6 @@ def run_spatial_fold(root: Path, config: Config, split: Split, plan: FitPlan,
         prediction = predict(final_model, test, features)
         predictions[name] = prediction
         groups = evaluate_predictions(test, prediction)
-        cropland = group_mask(test, REPORT_GROUPS[0])
         variants[name] = {
             "features": list(features),
             "rounds": {

@@ -8,7 +8,6 @@ report whether orbit mix could bias them.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from datetime import date, datetime, timezone

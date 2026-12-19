@@ -14,7 +14,7 @@ import requests
 from delta_crops.config import Config, data_dir, load_config
 from delta_crops.ingestion import bronze
 from delta_crops.ingestion.earth_search import expected_assets, search_scenes
-from delta_crops.errors import AssetFailure, to_exit_code, TransientFailure
+from delta_crops.errors import AssetFailure, TransientFailure
 
 
 def _parse_date(value: str) -> date:

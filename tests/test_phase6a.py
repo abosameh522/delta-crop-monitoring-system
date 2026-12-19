@@ -2,7 +2,6 @@
 
 import json
 from hashlib import sha256
-import time
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date, timedelta
@@ -267,7 +266,7 @@ def test_silver_fingerprint_changes_when_selected_asset_changes(tmp_path, monkey
     # Create a mock grid and config
     from delta_crops.transform.grid import Grid
     import numpy as np
-    from delta_crops.config import Config, BBox, Seasons, Sources, Quality, Silver, Grid as GridConfig, Gold, Heatwave
+    from delta_crops.config import Config, BBox, Seasons, Sources, Quality, Silver, Grid as GridConfig
 
     grid = Grid(x0=0.0, y0=0.0, ncols=10, nrows=10, cell_size_m=100)
     keep_cells = np.ones(100, dtype=bool)

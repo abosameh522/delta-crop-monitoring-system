@@ -16,13 +16,12 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from prefect import flow, task
 
-from delta_crops.config import Config, load_config
+from delta_crops.config import Config
 from delta_crops.gold.as_of import season_states
-from delta_crops.orchestration.steps import append_run_log
 
 logger = logging.getLogger(__name__)
 

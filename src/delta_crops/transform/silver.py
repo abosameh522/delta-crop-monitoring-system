@@ -395,7 +395,7 @@ def build(
       - No fingerprint (legacy file): if --adopt, verify and write fingerprint then skip
         (counted as "adopted"); else skip and report "unfingerprinted".
     """
-    from delta_crops.errors import SilverDateFailure, TransientFailure
+    from delta_crops.errors import TransientFailure
 
     ledger = bronze_reader.load_ledger(data_root)
     expected_rows = int(keep_cells.sum())
