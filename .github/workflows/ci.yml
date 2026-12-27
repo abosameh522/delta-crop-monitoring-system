@@ -17,8 +17,8 @@ jobs:
     name: Lint, tests, coverage, and compose config
     runs-on: ubuntu-latest
     env:
-      DELTA_CROPS_DUCKDB_EXTENSION_DIR: ${{ runner.temp }}/duckdb_extensions
-      DUCKDB_EXTENSION_DIRECTORY: ${{ runner.temp }}/duckdb_extensions
+      DELTA_CROPS_DUCKDB_EXTENSION_DIR: /tmp/duckdb_extensions
+      DUCKDB_EXTENSION_DIRECTORY: /tmp/duckdb_extensions
     steps:
       - uses: actions/checkout@v4
 
@@ -41,7 +41,7 @@ jobs:
       - name: Install DuckDB delta extension for host test runner
         run: |
           mkdir -p "$DELTA_CROPS_DUCKDB_EXTENSION_DIR"
-          uv run --frozen --no-sync python -c "import duckdb; con = duckdb.connect(':memory:', config={'extension_directory': '${{ runner.temp }}/duckdb_extensions'}); con.execute('INSTALL delta'); con.execute('LOAD delta'); con.close()"
+          uv run --frozen --no-sync python -c "import duckdb; con = duckdb.connect(':memory:', config={'extension_directory': '/tmp/duckdb_extensions'}); con.execute('INSTALL delta'); con.execute('LOAD delta'); con.close()"
 
       - name: Run unit and integration tests with coverage gate
         run: uv run --frozen --no-sync pytest --cov=delta_crops --cov-fail-under=85
