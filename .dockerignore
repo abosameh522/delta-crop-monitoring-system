@@ -7,6 +7,7 @@ data/
 .gitignore
 .prefect/
 .prefect-test/
+.duckdb/
 
 # Python and test caches / build artifacts.
 **/__pycache__/
@@ -14,6 +15,7 @@ data/
 *.egg-info/
 build/
 dist/
+artifacts/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
@@ -21,11 +23,10 @@ dist/
 # Secrets.
 .env
 
-# Not needed at runtime; keeps the image small and the context fast.
+# Not needed at runtime; keeps the image small and the build context fast.
 tests/
 docs/
 assets/
 scripts/
 *.parquet
 *.tif
-*.parquet.fingerprint.json

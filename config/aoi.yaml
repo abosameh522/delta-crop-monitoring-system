@@ -35,16 +35,15 @@ quality:
   min_weekly_observations: 2
   max_weekly_masked_pct: 50
 
-#: Bronze asset retry policy (Phase 6a step 7). Only rasterio RasterioIOError is
-#: retried, 3 attempts per asset with exponential backoff. The task may retry a
+#: Bronze asset retry policy. Only rasterio RasterioIOError is retried,
+#: 3 attempts per asset with exponential backoff. The task may retry a
 #: whole run 3 times, so one asset can be attempted at most 3 x 3 = 9 times.
 #: AssetFailure (exit 4) is not retried by the task.
 ingestion:
   asset_attempts: 3
   retry_base_delay_s: 1.0
 
-#: Bronze -> Silver rules (Phase 3). Values here are the ones the code reads;
-#: PROJECT.md documents why each was chosen.
+#: Bronze -> Silver transformation rules.
 silver:
   #: A cell keeps a value only if at least this share of its in-AOI 10 m pixels
   #: has a valid NDVI (unmasked AND non-zero reflectance AND denominator > 0).
@@ -112,7 +111,7 @@ silver:
       max_delta_median_ndvi: 0.05
       grouping: "none"
 
-#: Phase 4 quality rules. Missing NDVI is reported, never filled.
+#: Data quality rules. Missing NDVI is reported, never filled.
 #: Gap thresholds were revised after measuring the real Silver distributions.
 data_quality:
   ndvi_min: -1.0
@@ -160,7 +159,7 @@ data_quality:
     - "2023-08-06"
     - "2023-09-05"
 
-#: Phase 5 Gold rules. ISO weeks 19-38 are fully inside 1 May - 30 Sep in every
+#: Gold layer rules. ISO weeks 19-38 are fully inside 1 May - 30 Sep in every
 #: season year, so a same-ISO-week anomaly compares equal-length weeks. Weeks
 #: 17/18/39/40 are partial in at least one year and stay in Silver only.
 gold:
@@ -182,3 +181,12 @@ gold:
   orbit_cache: "silver/_cache/orbits.parquet"
   duckdb_threads: 4
   duckdb_memory_limit: "3GB"
+
+#: Out-of-core DuckDB engine, contract quarantine, and Delta Lake maintenance defaults.
+lakehouse:
+  duckdb_memory_limit: "1024MB"
+  duckdb_threads: 4
+  duckdb_temp_dir: "data/_tmp/duckdb"
+  duckdb_extension_dir: null
+  max_quarantine_ratio: 0.25
+  vacuum_retention_hours: 168

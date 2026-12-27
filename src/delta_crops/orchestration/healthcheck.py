@@ -2,14 +2,13 @@
 
 Two modes, both with ``--api-url``:
 
-  server        --home /var/lib/prefect
-                API reachable and its state directory writable.
-  orchestrator  --deployment <flow-name>/<deployment-name>
-                API reachable and the deployment exists and is not paused.
+  server           --home /var/lib/prefect
+                   API reachable and its state directory writable.
+  pipeline-worker  --deployment <flow-name>/<deployment-name>
+                   API reachable and the deployment exists and is not paused.
 
-What this proves and does not prove is documented in
-``docs/phase6b-docker.md``: it is not a heartbeat. A wedged runner that still
-has a registered, unpaused deployment would report healthy.
+This confirms registration and unpaused state only; it is not a worker heartbeat.
+See ``docs/architecture.md`` for deployment names and runtime layout.
 """
 
 from __future__ import annotations
@@ -33,8 +32,12 @@ def _get(url: str, timeout: float) -> tuple[int, bytes]:
         return response.status, response.read()
 
 
-def check(api_url: str | None = None, home: str | None = None,
-          deployment: str | None = None, timeout: float = 5.0) -> tuple[bool, str]:
+def check(
+    api_url: str | None = None,
+    home: str | None = None,
+    deployment: str | None = None,
+    timeout: float = 5.0,
+) -> tuple[bool, str]:
     """Return (healthy, human-readable detail)."""
     if home is not None:
         path = Path(home)
@@ -70,11 +73,17 @@ def check(api_url: str | None = None, home: str | None = None,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--api-url", default=None,
-                        help="Prefect API base URL (default: $PREFECT_API_URL)")
+    parser.add_argument(
+        "--api-url",
+        default=None,
+        help="Prefect API base URL (default: $PREFECT_API_URL)",
+    )
     parser.add_argument("--home", default=None, help="require this PREFECT_HOME to be writable")
-    parser.add_argument("--deployment", default=None,
-                        help="require <FLOW_NAME>/<DEPLOYMENT_NAME> to exist and be unpaused")
+    parser.add_argument(
+        "--deployment",
+        default=None,
+        help="require <FLOW_NAME>/<DEPLOYMENT_NAME> to exist and be unpaused",
+    )
     parser.add_argument("--timeout", type=float, default=5.0)
     args = parser.parse_args(argv)
 

@@ -1,4 +1,4 @@
-"""Phase 0 sanity checks: the project imports and the test harness works."""
+"""Package import sanity checks for the Delta lakehouse package."""
 
 import delta_crops
 

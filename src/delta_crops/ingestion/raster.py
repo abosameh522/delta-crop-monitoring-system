@@ -12,7 +12,7 @@ from rasterio.windows import Window, from_bounds
 
 from delta_crops.config import BBox
 
-#: GDAL/vsicurl settings used for every remote read. See PROJECT.md §3.4.
+#: GDAL/vsicurl settings tuned for windowed remote COG reads.
 GDAL_ENV: dict[str, str] = {
     # Never list a "directory" over HTTP; the COG URL is a single object.
     "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",

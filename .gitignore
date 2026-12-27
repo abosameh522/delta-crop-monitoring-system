@@ -4,14 +4,17 @@
 # Virtual environment
 .venv/
 
-# Prefect local state (images only; never committed)
+# Prefect local state (never committed)
 .prefect/
 .prefect-test/
+
+# DuckDB local extension/spill cache
+.duckdb/
 
 # Data lake (raw + derived data live only on the machine)
 data/
 
-# Phase 7+ model artifacts (metrics, matrices, model binaries)
+# Verification reports and local run artifacts
 artifacts/
 
 # Python
@@ -28,8 +31,3 @@ dist/
 .DS_Store
 .idea/
 .vscode/
-
-# The committed demo subset is small and deliberately part of the repository,
-# even though it sits under silver/ and artifacts/-style paths.
-!demo_data/
-!demo_data/**

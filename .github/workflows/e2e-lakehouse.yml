@@ -1,0 +1,83 @@
+name: E2E Lakehouse
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-lakehouse-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-lakehouse:
+    name: Unmocked lakehouse verification suite
+    runs-on: ubuntu-latest
+    env:
+      DELTA_CROPS_DUCKDB_EXTENSION_DIR: ${{ runner.temp }}/duckdb_extensions
+      DUCKDB_EXTENSION_DIRECTORY: ${{ runner.temp }}/duckdb_extensions
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.9"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Prepare DuckDB delta extension
+        run: |
+          mkdir -p "$DELTA_CROPS_DUCKDB_EXTENSION_DIR"
+          uv run --frozen --no-sync python -c "import duckdb; con = duckdb.connect(':memory:', config={'extension_directory': '${{ runner.temp }}/duckdb_extensions'}); con.execute('INSTALL delta'); con.execute('LOAD delta'); con.close()"
+
+      - name: Run E2E lakehouse verification
+        run: |
+          mkdir -p artifacts
+          uv run --frozen --no-sync python scripts/e2e_lakehouse.py --json-out artifacts/e2e_report.json
+
+      - name: Run partition and Z-ORDER pruning verification
+        run: uv run --frozen --no-sync python scripts/verify_pruning.py --json-out artifacts/pruning_report.json
+
+      - name: Run out-of-core disk spill verification
+        run: uv run --frozen --no-sync python scripts/verify_out_of_core.py --rows 800000 --memory-limit-mb 128 --threads 1 --batch-size 200000 --json-out artifacts/spill_report.json
+
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lakehouse-verification-reports
+          path: artifacts/*.json
+          if-no-files-found: warn
+
+  docker-offline-smoke:
+    name: Docker build and offline delta_scan smoke check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build runtime image
+        run: docker build --target runtime -t delta-crops:local .
+
+      - name: Verify offline delta_scan inside runtime container
+        run: |
+          docker run --rm --memory=2g --cpus=2 --network=none delta-crops:local python -c "
+          import pyarrow as pa
+          from delta_crops.engine.delta_io import write_delta
+          from delta_crops.engine.duckdb_engine import open_duckdb
+          table = pa.table({'id': [1, 2, 3], 'val': [0.1, 0.2, 0.3]})
+          write_delta('/tmp/smoke_delta', table, mode='overwrite')
+          con = open_duckdb(memory_limit='256MB', threads=1, temp_directory='/tmp/duckdb_spill', auto_install_delta=False)
+          row = con.execute(\"SELECT COUNT(*) FROM delta_scan('/tmp/smoke_delta')\").fetchone()
+          con.close()
+          assert row == (3,), f'unexpected row count: {row}'
+          print('offline delta_scan ok:', row[0])
+          "

@@ -131,11 +131,35 @@ def pixel_mask(grid: Grid, polygon: dict) -> np.ndarray:
     ).astype(bool)
 
 
+BLOCK_5KM_CELLS = 50
+
+
 def cell_ids(grid: Grid) -> np.ndarray:
-    """cell_id = row * 1000 + col, over the kept cells."""
+    """cell_id = row * 1000 + col, over the envelope cells."""
     rows = np.repeat(np.arange(grid.nrows, dtype=np.int32), grid.ncols)
     cols = np.tile(np.arange(grid.ncols, dtype=np.int32), grid.nrows)
     return rows * 1000 + cols
+
+
+def cell_block_5km_ids(grid: Grid) -> np.ndarray:
+    """Deterministic 5 km spatial block ID (50 x 50 cells of 100 m), flattened row-major."""
+    block_cols = max(1, (grid.ncols + BLOCK_5KM_CELLS - 1) // BLOCK_5KM_CELLS)
+    rows = np.repeat(np.arange(grid.nrows, dtype=np.int32), grid.ncols)
+    cols = np.tile(np.arange(grid.ncols, dtype=np.int32), grid.nrows)
+    return ((rows // BLOCK_5KM_CELLS) * block_cols + (cols // BLOCK_5KM_CELLS)).astype(np.int32)
+
+
+def cell_zones(grid: Grid) -> np.ndarray:
+    """Deterministic UTM quadrant label (NW/NE/SW/SE) for each grid cell, flattened row-major."""
+    rows = np.repeat(np.arange(grid.nrows, dtype=np.int32), grid.ncols)
+    cols = np.tile(np.arange(grid.ncols, dtype=np.int32), grid.nrows)
+    is_north = (2 * rows) < grid.nrows
+    is_west = (2 * cols) < grid.ncols
+    return np.where(
+        is_north,
+        np.where(is_west, "NW", "NE"),
+        np.where(is_west, "SW", "SE"),
+    )
 
 
 def pixel_cell_index(grid: Grid) -> np.ndarray:
@@ -156,8 +180,14 @@ def centroid_lonlat(grid: Grid) -> tuple[np.ndarray, np.ndarray]:
 
 def grid_fingerprint(bbox: BBox, grid: Grid) -> str:
     payload = json.dumps(
-        {"bbox": bbox.as_list, "x0": grid.x0, "y0": grid.y0, "ncols": grid.ncols, "nrows": grid.nrows,
-         "cell": grid.cell_size_m},
+        {
+            "bbox": bbox.as_list,
+            "x0": grid.x0,
+            "y0": grid.y0,
+            "ncols": grid.ncols,
+            "nrows": grid.nrows,
+            "cell": grid.cell_size_m,
+        },
         sort_keys=True,
     )
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]

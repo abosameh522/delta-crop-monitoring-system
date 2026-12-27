@@ -1,4 +1,5 @@
 """Corrupt a disposable full Silver copy, never the real lake; prove CLI exit 10."""
+
 from __future__ import annotations
 
 import hashlib
@@ -13,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from delta_crops.config import data_dir
+from delta_crops.contracts.audit import read_dq_audit_log
 from delta_crops.quality.report import write_report
 
 
@@ -31,21 +33,31 @@ def main() -> None:
         index = table.schema.get_field_index("ndvi")
         values = table["ndvi"].to_pylist()
         values[0] = 1.25
-        pq.write_table(table.set_column(index, table.schema.field(index), pa.array(values,type=pa.float32())),target)
-        result = subprocess.run([sys.executable,"-m","delta_crops.quality.cli","--data-dir",str(copy)],
-            capture_output=True,text=True)
+        pq.write_table(table.set_column(index, table.schema.field(index), pa.array(values, type=pa.float32())), target)
+        result = subprocess.run(
+            [sys.executable, "-m", "delta_crops.quality.cli", "--data-dir", str(copy)], capture_output=True, text=True
+        )
         print(result.stdout, end="")
         print(f"Corruption CLI exit code: {result.returncode}")
         reports = list((copy / "silver/_reports/quality").glob("quality_*.json"))
         assert len(reports) == 1, result.stderr
         report = json.loads(reports[0].read_text())
-        assert result.returncode == 10 and any(c["check"]=="ndvi_range" and c["count"]==1 for c in report["checks"])
+        assert result.returncode == 10 and any(c["check"] == "ndvi_range" and c["count"] == 1 for c in report["checks"])
+        audit_rows = read_dq_audit_log(copy, run_id=report["run_id"]).to_pylist()
+        assert audit_rows and all(r["status"] == "failed" for r in audit_rows)
         assert hashlib.sha256(source.read_bytes()).hexdigest() == original_hash
-        report["acceptance_demo"] = dict(disposable_copy=True, ndvi_corruption=1.25,
-            cli_exit_code=result.returncode, original_file=str(source), original_sha256=original_hash,
-            original_unchanged=True, stdout=result.stdout)
+        report["acceptance_demo"] = dict(
+            disposable_copy=True,
+            ndvi_corruption=1.25,
+            cli_exit_code=result.returncode,
+            original_file=str(source),
+            original_sha256=original_hash,
+            original_unchanged=True,
+            audit_entries=len(audit_rows),
+            stdout=result.stdout,
+        )
         path = root / "silver/_reports/quality" / f"corruption_acceptance_{report['run_id']}.json"
-        write_report(path,report)
+        write_report(path, report)
         print(f"Original Silver unchanged. Acceptance report: {path}")
 
 

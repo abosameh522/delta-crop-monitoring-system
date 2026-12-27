@@ -67,7 +67,7 @@ class Quality:
 
 @dataclass(frozen=True)
 class Silver:
-    """Rules that turn Bronze rasters into Silver tables (Phase 3)."""
+    """Rules that turn Bronze rasters into Silver tables."""
 
     min_valid_fraction: float
     masked_scl_classes: tuple[int, ...]
@@ -79,10 +79,22 @@ class Silver:
 
 @dataclass(frozen=True)
 class Ingestion:
-    """Asset download retry policy (Phase 6a step 7)."""
+    """Asset download retry policy."""
 
     asset_attempts: int = 3
     retry_base_delay_s: float = 1.0
+
+
+@dataclass(frozen=True)
+class Lakehouse:
+    """Out-of-core DuckDB engine and Delta Lake lifecycle settings."""
+
+    duckdb_memory_limit: str = "1024MB"
+    duckdb_threads: int = 4
+    duckdb_temp_dir: str = "data/_tmp/duckdb"
+    duckdb_extension_dir: str | None = None
+    max_quarantine_ratio: float = 0.25
+    vacuum_retention_hours: int = 168
 
 
 @dataclass(frozen=True)
@@ -93,7 +105,7 @@ class Heatwave:
 
 @dataclass(frozen=True)
 class Gold:
-    """Rules that turn Silver into the weekly Gold tables (Phase 5)."""
+    """Rules that turn Silver into the weekly Gold tables."""
 
     week_first: int
     week_last: int
@@ -120,6 +132,7 @@ class Config:
     data_quality: dict[str, Any] | None = None
     gold: Gold | None = None
     ingestion: Ingestion = Ingestion()
+    lakehouse: Lakehouse = Lakehouse()
 
 
 def config_path(path: str | Path | None = None) -> Path:
@@ -173,6 +186,7 @@ def load_config(path: str | Path | None = None) -> Config:
         ),
         gold=_load_gold(raw.get("gold")),
         ingestion=_load_ingestion(raw.get("ingestion")),
+        lakehouse=_load_lakehouse(raw.get("lakehouse")),
     )
 
 
@@ -186,8 +200,23 @@ def _load_ingestion(raw: dict[str, Any] | None) -> Ingestion:
     )
 
 
+def _load_lakehouse(raw: dict[str, Any] | None) -> Lakehouse:
+    """Parse the optional lakehouse engine block; defaults apply when omitted."""
+    if raw is None:
+        return Lakehouse()
+    ext_dir = raw.get("duckdb_extension_dir")
+    return Lakehouse(
+        duckdb_memory_limit=str(raw.get("duckdb_memory_limit", "1024MB")),
+        duckdb_threads=int(raw.get("duckdb_threads", 4)),
+        duckdb_temp_dir=str(raw.get("duckdb_temp_dir", "data/_tmp/duckdb")),
+        duckdb_extension_dir=str(ext_dir) if ext_dir not in (None, "") else None,
+        max_quarantine_ratio=float(raw.get("max_quarantine_ratio", 0.25)),
+        vacuum_retention_hours=int(raw.get("vacuum_retention_hours", 168)),
+    )
+
+
 def _load_gold(raw: dict[str, Any] | None) -> Gold | None:
-    """Parse the Phase 5 block; absent means Gold is not configured yet."""
+    """Parse the Gold layer block; absent means Gold is not configured."""
     if raw is None:
         return None
     heatwave = raw["heatwave"]
@@ -211,7 +240,7 @@ def _load_gold(raw: dict[str, Any] | None) -> Gold | None:
 def require_gold(config: Config) -> Gold:
     """Return the Gold rules or fail loudly: thresholds have no implicit defaults."""
     if config.gold is None:
-        raise ValueError("config is missing the 'gold' block (Phase 5 thresholds)")
+        raise ValueError("config is missing the 'gold' block")
     return config.gold
 
 

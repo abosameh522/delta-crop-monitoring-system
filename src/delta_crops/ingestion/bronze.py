@@ -11,48 +11,32 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 from rasterio.errors import RasterioIOError
 
 from delta_crops.config import BBox, Config
+from delta_crops.contracts.quarantine import DEFAULT_MAX_QUARANTINE_RATIO, enforce_contract
+from delta_crops.contracts.schemas import BRONZE_INGESTION_LOG_ARROW, BRONZE_INGESTION_LOG_CONTRACT
+from delta_crops.engine.delta_io import (
+    is_delta_table,
+    make_run_id,
+    read_delta_version,
+    write_delta_replace_where,
+)
 from delta_crops.ingestion import weather
 from delta_crops.ingestion.earth_search import BAND_ASSETS, Scene
 from delta_crops.ingestion.raster import nodata_pct, read_window, write_cog
 
 LOG_FILENAME = "ingestion_log.jsonl"
-PARQUET_FILENAME = "ingestion_log.parquet"
-
-PA_SCHEMA = pa.schema(
-    [
-        ("asset_key", pa.string()),
-        ("ingested_at_utc", pa.timestamp("us", tz="UTC")),
-        ("source", pa.string()),
-        ("collection", pa.string()),
-        ("item_id", pa.string()),
-        ("tile", pa.string()),
-        ("acquired_at", pa.timestamp("us", tz="UTC")),
-        ("band", pa.string()),
-        ("path", pa.string()),
-        ("bytes", pa.int64()),
-        ("sha256", pa.string()),
-        ("cloud_cover", pa.float32()),
-        ("processing_baseline", pa.string()),
-        ("boa_offset_applied", pa.bool_()),
-        ("stac_href", pa.string()),
-        ("nodata_pct", pa.float32()),
-        ("resolution_m", pa.float32()),
-        ("duration_s", pa.float32()),
-        ("http_requests", pa.int32()),
-    ]
-)
+PA_SCHEMA = BRONZE_INGESTION_LOG_ARROW
 
 
 def log_path(data_root: Path) -> Path:
     return data_root / "bronze" / "_logs" / LOG_FILENAME
 
 
-def parquet_path(data_root: Path) -> Path:
-    return data_root / "bronze" / "_logs" / PARQUET_FILENAME
+def ingestion_log_path(data_root: Path) -> Path:
+    """Delta Lake table path for ``data/bronze/ingestion_log``."""
+    return data_root / "bronze" / "ingestion_log"
 
 
 def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
@@ -142,6 +126,7 @@ def _record_for_asset(
 ) -> dict[str, Any]:
     return {
         "asset_key": f"{scene.item_id}:{band}",
+        "year": int(scene.day.year),
         "ingested_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": "earth-search",
         "collection": "sentinel-2-l2a",
@@ -193,8 +178,7 @@ def ingest_scenes(
     attempts = int(policy.asset_attempts if attempts is None else attempts)
     if attempts < 1:
         raise ValueError("attempts must be >= 1")
-    base_delay = float(policy.retry_base_delay_s if retry_base_delay_s is None
-                       else retry_base_delay_s)
+    base_delay = float(policy.retry_base_delay_s if retry_base_delay_s is None else retry_base_delay_s)
 
     path = log_path(data_root)
     index = latest_records(read_records(path))
@@ -224,9 +208,7 @@ def ingest_scenes(
                 delay = base_delay * (2 ** (attempt - 1))
                 if delay > 0:
                     time.sleep(delay)
-        raise _AssetDownloadError(
-            f"{asset_key}: RasterioIOError after {attempts} attempt(s): {last}"
-        )
+        raise _AssetDownloadError(f"{asset_key}: RasterioIOError after {attempts} attempt(s): {last}")
 
     def download(scene: Scene, band: str) -> None:
         asset_key = f"{scene.item_id}:{band}"
@@ -240,9 +222,7 @@ def ingest_scenes(
             # write_cog is atomic, but a mocked or interrupted writer must not
             # leave target.tif.tmp behind either.
             tmp_path.unlink(missing_ok=True)
-            raise _AssetDownloadError(
-                f"{asset_key}: write_cog failed: {type(exc).__name__}: {exc}"
-            ) from exc
+            raise _AssetDownloadError(f"{asset_key}: write_cog failed: {type(exc).__name__}: {exc}") from exc
         # The ledger record is derived from the final file only: the size and
         # SHA-256 are computed after os.replace has made the output visible.
         record = _record_for_asset(
@@ -278,9 +258,7 @@ def ingest_scenes(
             except Exception as exc:  # noqa: BLE001 - asset-scoped and non-retryable
                 with lock:
                     stats["failed"] += 1
-                    stats["failed_assets"].append(
-                        {"asset_key": asset_key, "error": f"{type(exc).__name__}: {exc}"}
-                    )
+                    stats["failed_assets"].append({"asset_key": asset_key, "error": f"{type(exc).__name__}: {exc}"})
 
     if stats["failed"] > 0:
         print(f"Failed assets ({stats['failed']}):")
@@ -321,6 +299,7 @@ def ingest_weather(config: Config, year: int, data_root: Path, allow_partial: bo
         path,
         {
             "asset_key": asset_key,
+            "year": int(year),
             "ingested_at_utc": datetime.now(timezone.utc).isoformat(),
             "source": "open-meteo",
             "collection": "open-meteo-archive",
@@ -345,25 +324,129 @@ def ingest_weather(config: Config, year: int, data_root: Path, allow_partial: bo
     return "partial" if status == "partial" else "downloaded"
 
 
-def _parquet_rows(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _infer_record_year(record: dict[str, Any], acquired_at: datetime | None, ingested_at: datetime | None) -> int:
+    raw_year = record.get("year")
+    if raw_year is not None:
+        return int(raw_year)
+    if acquired_at is not None:
+        return int(acquired_at.year)
+    asset_key = str(record.get("asset_key") or "")
+    if asset_key.startswith("weather:"):
+        suffix = asset_key.split(":", 1)[1]
+        if suffix.isdigit():
+            return int(suffix)
+    if ingested_at is not None:
+        return int(ingested_at.year)
+    return datetime.now(timezone.utc).year
+
+
+def _delta_rows(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for record in records:
-        row = dict(record)
-        for key in ("ingested_at_utc", "acquired_at"):
-            value = row.get(key)
-            row[key] = datetime.fromisoformat(value) if value else None
-        rows.append(row)
+        ingested_at = _parse_utc_timestamp(record.get("ingested_at_utc"))
+        acquired_at = _parse_utc_timestamp(record.get("acquired_at"))
+        year = _infer_record_year(record, acquired_at, ingested_at)
+        rows.append(
+            {
+                "asset_key": record.get("asset_key"),
+                "year": year,
+                "ingested_at_utc": ingested_at,
+                "source": record.get("source"),
+                "collection": record.get("collection"),
+                "item_id": record.get("item_id"),
+                "tile": record.get("tile"),
+                "acquired_at": acquired_at,
+                "band": record.get("band"),
+                "path": record.get("path"),
+                "bytes": record.get("bytes"),
+                "sha256": record.get("sha256"),
+                "cloud_cover": record.get("cloud_cover"),
+                "processing_baseline": record.get("processing_baseline"),
+                "boa_offset_applied": record.get("boa_offset_applied"),
+                "stac_href": record.get("stac_href"),
+                "nodata_pct": record.get("nodata_pct"),
+                "resolution_m": record.get("resolution_m"),
+                "duration_s": record.get("duration_s"),
+                "http_requests": record.get("http_requests"),
+            }
+        )
     return rows
 
 
-def compact_log(data_root: Path) -> int:
-    """Deduplicate JSONL by asset_key and write the Parquet log atomically."""
+def read_ledger(data_root: Path) -> dict[str, dict[str, Any]]:
+    """Return latest ledger records by ``asset_key`` from Delta plus JSONL staging."""
+    index: dict[str, dict[str, Any]] = {}
+    delta_path = ingestion_log_path(data_root)
+    if is_delta_table(delta_path):
+        table = read_delta_version(delta_path).cast(BRONZE_INGESTION_LOG_ARROW)
+        for row in table.to_pylist():
+            rec = dict(row)
+            for ts_key in ("ingested_at_utc", "acquired_at"):
+                if isinstance(rec.get(ts_key), datetime):
+                    rec[ts_key] = rec[ts_key].isoformat()
+            index[rec["asset_key"]] = rec
+    for record in read_records(log_path(data_root)):
+        index[record["asset_key"]] = record
+    return index
+
+
+def compact_log(
+    data_root: Path,
+    *,
+    run_id: str | None = None,
+    max_quarantine_ratio: float = DEFAULT_MAX_QUARANTINE_RATIO,
+) -> int:
+    """Compact crash-safe JSONL staging into partitioned Delta table ``bronze/ingestion_log``.
+
+    Records are deduplicated by ``asset_key`` (latest wins), validated through
+    ``BRONZE_INGESTION_LOG_CONTRACT``, and committed per ``year`` via idempotent
+    Delta ``replaceWhere``.
+    """
     records = latest_records(read_records(log_path(data_root)))
-    rows = sorted(_parquet_rows(records.values()), key=lambda row: row["asset_key"])
-    table = pa.Table.from_pylist(rows, schema=PA_SCHEMA)
-    target = parquet_path(data_root)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".parquet.tmp")
-    pq.write_table(table, tmp, compression="zstd")
-    os.replace(tmp, target)
-    return len(rows)
+    if not records:
+        return 0
+
+    rows = sorted(_delta_rows(records.values()), key=lambda row: row["asset_key"])
+    by_year: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_year.setdefault(int(row["year"]), []).append(row)
+
+    resolved_run_id = run_id or make_run_id()
+    target = ingestion_log_path(data_root)
+    written = 0
+    for year in sorted(by_year):
+        year_table = pa.Table.from_pylist(by_year[year], schema=BRONZE_INGESTION_LOG_ARROW)
+        valid_table, _, _ = enforce_contract(
+            year_table,
+            BRONZE_INGESTION_LOG_CONTRACT,
+            data_root=data_root,
+            run_id=resolved_run_id,
+            year=year,
+            partition_key=f"year={year}",
+            max_quarantine_ratio=max_quarantine_ratio,
+        )
+        if valid_table.num_rows > 0:
+            write_delta_replace_where(
+                target,
+                valid_table,
+                predicate=f"year = {year}",
+                partition_by=["year"],
+                schema=BRONZE_INGESTION_LOG_ARROW,
+                run_id=resolved_run_id,
+                contract_version=BRONZE_INGESTION_LOG_CONTRACT.contract_version,
+                metadata={"year": str(year)},
+            )
+            written += valid_table.num_rows
+    return written

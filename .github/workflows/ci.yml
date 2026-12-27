@@ -4,33 +4,47 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    name: pytest (Python 3.12)
+    name: Lint, tests, coverage, and compose config
     runs-on: ubuntu-latest
+    env:
+      DELTA_CROPS_DUCKDB_EXTENSION_DIR: ${{ runner.temp }}/duckdb_extensions
+      DUCKDB_EXTENSION_DIRECTORY: ${{ runner.temp }}/duckdb_extensions
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.13.9"
+          python-version: "3.13"
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Create virtual environment
-        run: uv venv --python 3.12 .venv
+      - name: Install locked dependencies
+        run: uv sync --frozen --extra dev
 
-      - name: Install project and test dependencies
-        run: uv pip install --python .venv/bin/python ".[dev,dashboard]"
+      - name: Check lint and formatting with ruff
+        run: |
+          uv run --frozen --no-sync ruff check src tests scripts
+          uv run --frozen --no-sync ruff format --check src tests scripts
 
-      - name: Lint with ruff
-        run: .venv/bin/ruff check src tests
+      - name: Install DuckDB delta extension for host test runner
+        run: |
+          mkdir -p "$DELTA_CROPS_DUCKDB_EXTENSION_DIR"
+          uv run --frozen --no-sync python -c "import duckdb; con = duckdb.connect(':memory:', config={'extension_directory': '${{ runner.temp }}/duckdb_extensions'}); con.execute('INSTALL delta'); con.execute('LOAD delta'); con.close()"
 
-      - name: Run the default test suite
-        run: .venv/bin/python -m pytest -q
+      - name: Run unit and integration tests with coverage gate
+        run: uv run --frozen --no-sync pytest --cov=delta_crops --cov-fail-under=85
+
+      - name: Validate docker compose configuration
+        run: docker compose config -q

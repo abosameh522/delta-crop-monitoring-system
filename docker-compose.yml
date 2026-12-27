@@ -1,25 +1,15 @@
-# Local orchestration: a Prefect server plus one runner serving one deployment.
+# Local lakehouse scheduling stack: Prefect server plus one pipeline-worker runner.
 #
-# A served deployment needs the server's scheduler: on an ephemeral API Prefect
-# skips the scheduler service (perpetual_services registers it without
-# run_in_ephemeral), so interval schedules never fire. The server therefore runs
-# as its own process on a fixed port, and the runner points at it.
+# A served deployment needs the server's scheduler service: on an ephemeral API
+# Prefect skips the scheduler, so interval schedules never fire. Total live
+# memory caps stay at 2560m (server: 512m + pipeline-worker: 2048m).
 name: delta-crops
 
 x-image: &image
   context: .
   target: runtime
   args:
-    # Literal defaults. Never derive these from the shell: after `newgrp docker`
-    # `id -g` reports a different primary gid and the build user stops matching
-    # the owner of data/.
-    UID: "${HOST_UID:-1000}"
-    GID: "${HOST_GID:-1000}"
-
-x-dashboard: &dashboard
-  context: .
-  target: dashboard
-  args:
+    # Literal defaults so bind-mounted data/ ownership stays aligned with the host user.
     UID: "${HOST_UID:-1000}"
     GID: "${HOST_GID:-1000}"
 
@@ -27,6 +17,11 @@ services:
   server:
     build: *image
     image: delta-crops:local
+    mem_limit: 512m
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     init: true
     restart: unless-stopped
     stop_grace_period: 30s
@@ -55,9 +50,14 @@ services:
       retries: 3
       start_period: 40s
 
-  orchestrator:
+  pipeline-worker:
     build: *image
     image: delta-crops:local
+    mem_limit: 2048m
+    deploy:
+      resources:
+        limits:
+          memory: 2048M
     init: true
     restart: unless-stopped
     stop_grace_period: 30s
@@ -66,79 +66,34 @@ services:
       server:
         condition: service_healthy
     environment:
-      # data_dir() / config_path() read these when no CLI flag is given.
       DELTA_CROPS_DATA_DIR: /app/data
       DELTA_CROPS_CONFIG: /app/config/aoi.yaml
-      # The API is the `server` service, not an ephemeral server in this process.
+      DELTA_CROPS_DUCKDB_MEMORY_LIMIT: 1024MB
+      DELTA_CROPS_DUCKDB_TEMP_DIR: /tmp/duckdb_spill
+      DELTA_CROPS_DUCKDB_EXTENSION_DIR: /app/.duckdb/extensions
+      DUCKDB_EXTENSION_DIRECTORY: /app/.duckdb/extensions
       PREFECT_API_URL: http://server:4200/api
-      # Client-side scratch only: durable Prefect state lives on the server.
       PREFECT_HOME: /tmp/prefect
       PREFECT_SERVER_ANALYTICS_ENABLED: "false"
     env_file:
-      # Optional: only needed if Copernicus Data Space credentials are added
-      # later. Earth Search and Open-Meteo need no credentials.
+      # Optional credentials file for fallback data sources.
       - path: .env
         required: false
     volumes:
       - ./data:/app/data
       - ./config:/app/config:ro
+      - duckdb_spill:/tmp/duckdb_spill
     healthcheck:
       test: ["CMD", "python", "-m", "delta_crops.orchestration.healthcheck",
              "--api-url", "http://server:4200/api",
-             "--deployment", "delta-crops-phase6a/delta-crops-scheduled"]
+             "--deployment", "delta-crop-lakehouse/scheduled-elt"]
       interval: 60s
       timeout: 10s
       retries: 3
       start_period: 60s
 
-  # One-shot: project the newest quality and Gold-gate reports into
-  # data/gold/_reports/pipeline_health.json. Writes exactly one file.
-  #   docker compose --profile dashboard up -d
-  health-publish:
-    profiles: ["dashboard"]
-    build: *dashboard
-    image: delta-crops:dashboard
-    init: true
-    restart: "no"
-    environment:
-      DELTA_CROPS_DATA_DIR: /app/data
-    volumes:
-      # Read-write on purpose: this is the only dashboard-side writer, and it
-      # touches only data/gold/_reports/pipeline_health.json.
-      - ./data:/app/data
-    command: ["python", "-m", "delta_crops.dashboard.health"]
-
-  # The Streamlit app. Reads Gold, the published health summary and artifacts;
-  # both bind mounts are read-only. The guard in dashboard/data.py refuses any
-  # non-SELECT query, and the image carries no pipeline credentials.
-  dashboard:
-    profiles: ["dashboard"]
-    build: *dashboard
-    image: delta-crops:dashboard
-    init: true
-    restart: unless-stopped
-    depends_on:
-      health-publish:
-        condition: service_completed_successfully
-    ports:
-      - "127.0.0.1:8501:8501"
-    environment:
-      DELTA_CROPS_DATA: /app/data
-      DELTA_CROPS_PREDICTIONS: /app/artifacts/phase8/predictions/temporal_2024.parquet
-      DELTA_CROPS_ARTIFACTS: /app/artifacts/phase7
-    volumes:
-      - ./data:/app/data:ro
-      - ./artifacts:/app/artifacts:ro
-    healthcheck:
-      test: ["CMD", "python", "-c",
-             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=5)"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-
-  # Container-side test run. `tests/` is deliberately not in the image, so it is
-  # mounted read-only; pytest comes from the `test` build stage.
+  # Container-side test runner. `tests/` and `scripts/` are mounted read-only;
+  # pytest and coverage tools live only in the `test` stage.
   #   docker compose --profile test run --rm tests
   tests:
     profiles: ["test"]
@@ -149,17 +104,30 @@ services:
         UID: "${HOST_UID:-1000}"
         GID: "${HOST_GID:-1000}"
     image: delta-crops:test
+    mem_limit: 2048m
+    deploy:
+      resources:
+        limits:
+          memory: 2048M
     init: true
     restart: "no"
     environment:
       DELTA_CROPS_DATA_DIR: /app/data
       DELTA_CROPS_CONFIG: /app/config/aoi.yaml
-      # No PREFECT_API_URL: the tests start their own in-process harness server.
+      DELTA_CROPS_DUCKDB_MEMORY_LIMIT: 1024MB
+      DELTA_CROPS_DUCKDB_TEMP_DIR: /tmp/duckdb_spill
+      DELTA_CROPS_DUCKDB_EXTENSION_DIR: /app/.duckdb/extensions
+      DUCKDB_EXTENSION_DIRECTORY: /app/.duckdb/extensions
+      # No PREFECT_API_URL: tests start an isolated in-process server harness.
       PREFECT_HOME: /tmp/prefect-test
       PYTHONUNBUFFERED: "1"
     volumes:
-      # Read-only on purpose: a test that writes the real lake must fail.
+      # Read-only on purpose: any test writing to the host lake must fail.
       - ./data:/app/data:ro
       - ./config:/app/config:ro
       - ./tests:/app/tests:ro
+      - ./scripts:/app/scripts:ro
     command: ["pytest", "-q", "-m", "not slow and not flow"]
+
+volumes:
+  duckdb_spill:

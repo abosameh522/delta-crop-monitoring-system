@@ -86,7 +86,10 @@ def select_best(scenes: Iterable[Scene]) -> list[Scene]:
     for scene in scenes:
         key = (scene.tile, scene.day)
         current = best.get(key)
-        if current is None or (baseline_key(scene.baseline), scene.item_id) > (baseline_key(current.baseline), current.item_id):
+        if current is None or (baseline_key(scene.baseline), scene.item_id) > (
+            baseline_key(current.baseline),
+            current.item_id,
+        ):
             best[key] = scene
     return sorted(best.values(), key=lambda scene: (scene.day, scene.tile))
 

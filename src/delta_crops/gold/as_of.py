@@ -1,11 +1,11 @@
-"""Per-year observation cut-off (`as_of`) for Gold.
+"""Per-year observation cut-off (``as_of``) for Gold.
 
 Gold never consults the wall clock. A season is *complete* when every configured
-weather day from season start to season end is present in
-`silver/weather.parquet` (the season end has therefore passed). A complete
-season is observed through its configured season end, whatever the date of the
-last image. A season that is still in progress is observed through the earlier
-of its last Silver acquisition date and its last weather date.
+weather day from season start to season end is present in ``silver/weather``
+(the season end has therefore passed). A complete season is observed through its
+configured season end, whatever the date of the last image. A season that is
+still in progress is observed through the earlier of its last Silver acquisition
+date and its last weather date.
 
 Only complete seasons may contribute to another year's anomaly baseline.
 """
@@ -19,6 +19,10 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from delta_crops.config import Config
+from delta_crops.engine.delta_io import delta_scan_sql, is_delta_table
+from delta_crops.engine.duckdb_engine import open_duckdb
+from delta_crops.transform.silver import ndvi_table_path
+from delta_crops.transform.weather import weather_table_path
 
 
 @dataclass(frozen=True)
@@ -45,28 +49,46 @@ def expected_weather_days(config: Config, year: int) -> int:
 
 
 def weather_dates_by_year(root: Path) -> dict[int, set[date]]:
-    """Distinct weather dates per year from the Silver weather table."""
-    path = root / "silver" / "weather.parquet"
-    if not path.is_file():
+    """Distinct weather dates per year from the ``silver/weather`` Delta table."""
+    delta_dir = weather_table_path(root)
+    if is_delta_table(delta_dir):
+        con = open_duckdb(temp_directory=root / "_tmp" / "duckdb", load_delta=True)
+        try:
+            scan = delta_scan_sql(delta_dir)
+            rows = con.execute(f"SELECT DISTINCT date FROM {scan} WHERE date IS NOT NULL").fetchall()
+        finally:
+            con.close()
+        by_year: dict[int, set[date]] = {}
+        for (day,) in rows:
+            by_year.setdefault(day.year, set()).add(day)
+        return by_year
+
+    legacy_path = root / "silver" / "weather.parquet"
+    if not legacy_path.is_file():
         return {}
-    dates = pq.read_table(path, columns=["date"]).column("date").to_pylist()
-    by_year: dict[int, set[date]] = {}
+    dates = pq.read_table(legacy_path, columns=["date"]).column("date").to_pylist()
+    by_year = {}
     for day in dates:
         by_year.setdefault(day.year, set()).add(day)
     return by_year
 
 
 def latest_acquisition_by_year(root: Path) -> dict[int, date]:
-    """Latest date with a Silver NDVI partition per year (the last processed image).
+    """Latest acquisition date per year present in ``silver/ndvi``."""
+    delta_dir = ndvi_table_path(root)
+    if is_delta_table(delta_dir):
+        con = open_duckdb(temp_directory=root / "_tmp" / "duckdb", load_delta=True)
+        try:
+            scan = delta_scan_sql(delta_dir)
+            rows = con.execute(f"SELECT year, max(date) FROM {scan} GROUP BY year").fetchall()
+        finally:
+            con.close()
+        return {int(year): day for year, day in rows if year is not None and day is not None}
 
-    The Silver writer names one file per date (`date=YYYY-MM-DD.parquet`), so the
-    partition names are the acquisition dates and no pixel data has to be read.
-    """
-    directory = root / "silver" / "ndvi"
-    if not directory.is_dir():
+    if not delta_dir.is_dir():
         return {}
     latest: dict[int, date] = {}
-    for path in directory.glob("year=*/*/date=*.parquet"):
+    for path in delta_dir.glob("year=*/*/date=*.parquet"):
         year = int(path.parent.parent.name.split("=", 1)[1])
         day = date.fromisoformat(path.stem.split("=", 1)[1])
         if year not in latest or day > latest[year]:

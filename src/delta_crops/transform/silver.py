@@ -1,15 +1,14 @@
-"""Bronze -> Silver: NDVI per 100 m cell, per acquisition date.
+"""Bronze -> Silver: NDVI per 100 m cell, per acquisition date in Delta Lake.
 
 One date at a time: read the AOI windows of the available tiles, mask with SCL,
 mosaic into a global 10 m canvas (first valid pixel wins, tile priority from
-config), aggregate 10x10 blocks to 100 m cells, write one Parquet file per date.
-Every kept cell is written for every date, so rows = dates x kept cells.
+config), aggregate 10x10 blocks to 100 m cells, validate through the versioned
+Silver NDVI contract, and commit idempotently via Delta ``replaceWhere``.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import resource
 import time
@@ -25,111 +24,23 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from delta_crops.config import Config
+from delta_crops.contracts.quarantine import enforce_contract
+from delta_crops.contracts.schemas import SILVER_NDVI_ARROW, SILVER_NDVI_CONTRACT
+from delta_crops.engine.delta_io import (
+    canonical_hash,
+    delta_scan_sql,
+    is_delta_table,
+    latest_commit_metadata,
+    make_run_id,
+    write_delta_replace_where,
+)
+from delta_crops.engine.duckdb_engine import open_lakehouse_duckdb
+from delta_crops.errors import QualityFailure, TransientFailure
 from delta_crops.transform import bronze_reader
-from delta_crops.transform.grid import PIXELS_PER_CELL, Grid, cell_ids
+from delta_crops.transform.grid import PIXELS_PER_CELL, Grid, cell_ids, cell_zones
 from delta_crops.transform.reflectance import ndvi_with_mask
 
-# Fingerprint code version — bump when fingerprint logic changes.
-SILVER_FINGERPRINT_VERSION = "silver_v1"
-
-
-def fingerprint_path(root: Path, day: date) -> Path:
-    """Path to the fingerprint file for a Silver NDVI parquet."""
-    return ndvi_path(root, day).with_suffix(".parquet.fingerprint.json")
-
-
-def _hash_grid(grid: Grid) -> str:
-    """Stable hash of the grid parameters that affect Silver output."""
-    blob = f"{grid.x0}|{grid.y0}|{grid.ncols}|{grid.nrows}|{grid.cell_size_m}"
-    return hashlib.sha256(blob.encode()).hexdigest()[:16]
-
-
-def _hash_config_silver(config: Config) -> str:
-    """Stable hash of Silver config parameters that affect processing."""
-    s = config.silver
-    blob = (
-        f"masked_scl={s.masked_scl_classes}|"
-        f"dark_pct={s.max_scl_dark_pct}|"
-        f"unclass_pct={s.max_scl_unclassified_pct}|"
-        f"priority={s.tile_priority}|"
-        f"min_valid_frac={s.min_valid_fraction}"
-    )
-    return hashlib.sha256(blob.encode()).hexdigest()[:16]
-
-
-def _hash_cells(keep_cells: np.ndarray, total_px: np.ndarray) -> str:
-    """Stable hash of the cell mask and total pixels per cell."""
-    # Use bytes of the arrays for deterministic hashing
-    blob = keep_cells.tobytes() + total_px.tobytes()
-    return hashlib.sha256(blob).hexdigest()[:16]
-
-
-def compute_fingerprint(
-    tiles: dict[str, dict[str, bronze_reader.Asset]],
-    grid: Grid,
-    keep_cells: np.ndarray,
-    total_px: np.ndarray,
-    config: Config,
-) -> dict[str, Any]:
-    """Compute a fingerprint for one date's Silver inputs."""
-    assets = {}
-    for tile, bands in tiles.items():
-        assets[tile] = {
-            band: {"item_id": asset.item_id, "sha256": asset.sha256}
-            for band, asset in bands.items()
-        }
-    return {
-        "version": SILVER_FINGERPRINT_VERSION,
-        "assets": assets,
-        "grid_hash": _hash_grid(grid),
-        "cells_hash": _hash_cells(keep_cells, total_px),
-        "silver_config_hash": _hash_config_silver(config),
-    }
-
-
-def write_fingerprint(path: Path, fingerprint: dict[str, Any]) -> None:
-    """Write fingerprint JSON atomically."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(fingerprint, f, sort_keys=True, separators=(",", ":"))
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def read_fingerprint(path: Path) -> dict[str, Any] | None:
-    """Read fingerprint JSON; return None if missing or invalid."""
-    if not path.exists():
-        return None
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:  # noqa: BLE001 - corrupt fingerprint is treated as missing
-        return None
-
-
-def fingerprints_match(stored: dict[str, Any] | None, current: dict[str, Any]) -> bool:
-    """Check if stored fingerprint matches current inputs."""
-    if stored is None:
-        return False
-    # Version mismatch means we can't compare
-    if stored.get("version") != SILVER_FINGERPRINT_VERSION:
-        return False
-    return stored == current
-
-
-NDVI_SCHEMA = pa.schema(
-    [
-        ("cell_id", pa.int32()),
-        ("date", pa.date32()),
-        ("ndvi", pa.float32()),
-        ("valid_pixels", pa.uint8()),
-        ("total_pixels", pa.uint8()),
-        ("masked_pct", pa.float32()),
-    ]
-)
+NDVI_SCHEMA = SILVER_NDVI_ARROW
 
 REPORT_SCHEMA = pa.schema(
     [
@@ -167,12 +78,63 @@ class MergeResult:
     overlap_median: float | None
 
 
+def ndvi_table_path(root: Path) -> Path:
+    """Delta Lake table path for ``data/silver/ndvi``."""
+    return root / "silver" / "ndvi"
+
+
 def ndvi_path(root: Path, day: date) -> Path:
+    """Legacy per-date Hive Parquet path (retained for backward-compatible quality readers)."""
     return root / "silver" / "ndvi" / f"year={day.year}" / f"month={day.month:02d}" / f"date={day.isoformat()}.parquet"
 
 
 def reports_dir(root: Path) -> Path:
     return root / "silver" / "_reports"
+
+
+def _hash_grid(grid: Grid) -> str:
+    blob = f"{grid.x0}|{grid.y0}|{grid.ncols}|{grid.nrows}|{grid.cell_size_m}"
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def _hash_config_silver(config: Config) -> str:
+    s = config.silver
+    blob = (
+        f"masked_scl={s.masked_scl_classes}|"
+        f"dark_pct={s.max_scl_dark_pct}|"
+        f"unclass_pct={s.max_scl_unclassified_pct}|"
+        f"priority={s.tile_priority}|"
+        f"min_valid_frac={s.min_valid_fraction}"
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def _hash_cells(keep_cells: np.ndarray, total_px: np.ndarray) -> str:
+    blob = keep_cells.tobytes() + total_px.tobytes()
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def compute_input_hash(
+    tiles: dict[str, dict[str, bronze_reader.Asset]],
+    grid: Grid,
+    keep_cells: np.ndarray,
+    total_px: np.ndarray,
+    config: Config,
+) -> str:
+    """Deterministic SHA-256 of one date's Bronze inputs, grid, and Silver config."""
+    assets = {
+        tile: {band: {"item_id": asset.item_id, "sha256": asset.sha256} for band, asset in bands.items()}
+        for tile, bands in tiles.items()
+    }
+    return canonical_hash(
+        {
+            "contract_version": SILVER_NDVI_CONTRACT.contract_version,
+            "assets": assets,
+            "grid_hash": _hash_grid(grid),
+            "cells_hash": _hash_cells(keep_cells, total_px),
+            "silver_config_hash": _hash_config_silver(config),
+        }
+    )
 
 
 def block_slice(canvas: np.ndarray, block: np.ndarray, row_off: int, col_off: int) -> tuple[slice, slice, slice, slice]:
@@ -238,23 +200,64 @@ def aggregate_canvas(
     keep_cells: np.ndarray,
     min_valid_fraction: float,
     grid: Grid,
+    seen_pixels: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """10x10 block means to 100 m cells, flattened to kept cells."""
     shape = grid.nrows, PIXELS_PER_CELL, grid.ncols, PIXELS_PER_CELL
-    counts = claimed.reshape(shape).sum(axis=(1, 3), dtype=np.uint16)
+    counts = claimed.reshape(shape).sum(axis=(1, 3), dtype=np.int32)
     sums = np.where(claimed, canvas, 0.0).reshape(shape).sum(axis=(1, 3), dtype=np.float64)
     mean = np.divide(sums, counts, out=np.full(sums.shape, np.nan, dtype="float64"), where=counts > 0)
 
-    masked_pct = np.where(total_px > 0, 100.0 * (1.0 - counts / np.maximum(total_px, 1)), 100.0)
-    ndvi_cell = np.where(counts >= total_px * min_valid_fraction, mean, np.nan).astype("float32")
+    denom = np.maximum(total_px, 1)
+    valid_fraction = np.where(total_px > 0, counts / denom, 0.0)
+    masked_pct = np.where(total_px > 0, 100.0 * (1.0 - counts / denom), 100.0)
+    masked_pixels = np.maximum(total_px - counts, 0)
+    is_ok = (total_px > 0) & (counts > 0) & (counts >= total_px * min_valid_fraction) & np.isfinite(mean)
+    ndvi_cell = np.where(is_ok, mean, np.nan).astype("float32")
+
+    if seen_pixels is not None:
+        seen_counts = seen_pixels.reshape(shape).sum(axis=(1, 3), dtype=np.int32)
+        no_data = (total_px == 0) | (seen_counts == 0)
+    else:
+        no_data = total_px == 0
+
+    status_grid = np.where(
+        is_ok,
+        "ok",
+        np.where(no_data, "no_data", np.where(counts == 0, "masked", "insufficient_valid_pixels")),
+    )
 
     keep_flat = keep_cells.ravel()
     return {
         "ndvi": ndvi_cell.ravel()[keep_flat],
-        "valid_pixels": counts.ravel()[keep_flat].astype("uint8"),
-        "total_pixels": total_px.ravel()[keep_flat].astype("uint8"),
+        "valid_pixels": counts.ravel()[keep_flat].astype("int16"),
+        "total_pixels": total_px.ravel()[keep_flat].astype("int16"),
+        "masked_pixels": masked_pixels.ravel()[keep_flat].astype("int16"),
+        "valid_fraction": np.clip(valid_fraction.ravel()[keep_flat], 0.0, 1.0).astype("float32"),
         "masked_pct": np.clip(masked_pct.ravel()[keep_flat], 0.0, 100.0).astype("float32"),
+        "status": status_grid.ravel()[keep_flat],
     }
+
+
+def _cell_tile_ids(
+    tile_contributions: list[tuple[str, np.ndarray]],
+    keep_flat: np.ndarray,
+    grid: Grid,
+) -> list[str | None]:
+    """Derive per-cell winning tile string (e.g. ``'36RTV'`` or ``'36RTV+36RUV'``)."""
+    n_kept = int(keep_flat.sum())
+    if not tile_contributions or n_kept == 0:
+        return [None] * n_kept
+    shape = grid.nrows, PIXELS_PER_CELL, grid.ncols, PIXELS_PER_CELL
+    per_tile: list[tuple[str, np.ndarray]] = []
+    for tile, written_mask in tile_contributions:
+        cell_has_tile = written_mask.reshape(shape).any(axis=(1, 3)).ravel()[keep_flat]
+        per_tile.append((tile, cell_has_tile))
+    labels: list[str | None] = []
+    for idx in range(n_kept):
+        names = [tile for tile, mask in per_tile if mask[idx]]
+        labels.append("+".join(names) if names else None)
+    return labels
 
 
 def process_date(
@@ -266,7 +269,7 @@ def process_date(
     total_px: np.ndarray,
     config: Config,
 ) -> DateOutcome:
-    """Compute one date's 100 m NDVI rows (kept cells only)."""
+    """Compute one date's 100 m NDVI rows (kept cells only) matching ``SILVER_NDVI_ARROW``."""
     masked_classes = config.silver.masked_scl_classes
     priority = list(config.silver.tile_priority)
     order = [t for t in priority if t in tiles] + sorted(t for t in tiles if t not in priority)
@@ -277,6 +280,7 @@ def process_date(
     scl_counts = np.zeros(256, dtype=np.int64)
     overlap_pixels = 0
     overlap_medians: list[float] = []
+    tile_contributions: list[tuple[str, np.ndarray]] = []
 
     for tile in order:
         bands = tiles[tile]
@@ -289,7 +293,10 @@ def process_date(
         ndvi, valid = ndvi_with_mask(red, nir, scl, masked_classes)
         del red, nir
         row_off, col_off = bronze_reader.tile_offsets(red_transform, grid.x0, grid.y_top)
+        before_claimed = claimed.copy()
         merged = merge_block(canvas, claimed, ndvi, valid, pixel_mask, row_off, col_off)
+        tile_contributions.append((tile, claimed & ~before_claimed))
+        del before_claimed
         overlap_pixels += merged.overlap_pixels
         if merged.overlap_median is not None:
             overlap_medians.append(merged.overlap_median)
@@ -303,39 +310,56 @@ def process_date(
             seen[rs, cs] |= pixel_mask[rs, cs]
         del scl, ndvi, valid
 
-    arrays = aggregate_canvas(canvas, claimed, total_px, keep_cells, config.silver.min_valid_fraction, grid)
-    del canvas, claimed
-    # NaN means "no value" for a cell; store it as a real Parquet NULL so SQL
-    # `is null` works and downstream aggregates skip it naturally.
-    ndvi_array = pc.if_else(
-        pc.is_nan(pa.array(arrays["ndvi"], type=pa.float32())),
-        pa.scalar(None, pa.float32()),
-        pa.array(arrays["ndvi"], type=pa.float32()),
+    arrays = aggregate_canvas(
+        canvas,
+        claimed,
+        total_px,
+        keep_cells,
+        config.silver.min_valid_fraction,
+        grid,
+        seen_pixels=seen,
     )
+    del canvas, claimed, seen
+
+    keep_flat = keep_cells.ravel()
+    n_rows = len(arrays["ndvi"])
+    # NaN means "no value" for a cell; store it as a real Arrow NULL so SQL
+    # `is null` works and downstream aggregates skip it naturally.
+    raw_ndvi = pa.array(arrays["ndvi"], type=pa.float32())
+    ndvi_array = pc.if_else(pc.is_nan(raw_ndvi), pa.scalar(None, pa.float32()), raw_ndvi)
+    zones = cell_zones(grid)[keep_flat].tolist()
+    tile_ids = _cell_tile_ids(tile_contributions, keep_flat, grid)
+
     table = pa.Table.from_arrays(
         [
-            pa.array(cell_ids(grid)[keep_cells.ravel()], type=pa.int32()),
-            pa.array([day] * len(arrays["ndvi"]), type=pa.date32()),
+            pa.array(cell_ids(grid)[keep_flat], type=pa.int32()),
+            pa.array([day] * n_rows, type=pa.date32()),
+            pa.array([day.year] * n_rows, type=pa.int32()),
+            pa.array(zones, type=pa.string()),
             ndvi_array,
-            pa.array(arrays["valid_pixels"], type=pa.uint8()),
-            pa.array(arrays["total_pixels"], type=pa.uint8()),
+            pa.array(arrays["valid_pixels"], type=pa.int16()),
+            pa.array(arrays["total_pixels"], type=pa.int16()),
+            pa.array(arrays["masked_pixels"], type=pa.int16()),
+            pa.array(arrays["valid_fraction"], type=pa.float32()),
             pa.array(arrays["masked_pct"], type=pa.float32()),
+            pa.array(arrays["status"].tolist(), type=pa.string()),
+            pa.array(tile_ids, type=pa.string()),
         ],
-        schema=NDVI_SCHEMA,
+        schema=SILVER_NDVI_ARROW,
     )
 
     finite = arrays["ndvi"][np.isfinite(arrays["ndvi"])]
     stats = {
         "date": day,
         "tiles": ",".join(order),
-        "rows": int(len(arrays["ndvi"])),
+        "rows": int(n_rows),
         "ndvi_p05": float(np.percentile(finite, 5)) if finite.size else None,
         "ndvi_p50": float(np.percentile(finite, 50)) if finite.size else None,
         "ndvi_p95": float(np.percentile(finite, 95)) if finite.size else None,
-        "null_pct": float(100.0 * (1 - finite.size / max(len(arrays["ndvi"]), 1))),
-        "masked_p50": float(np.percentile(arrays["masked_pct"], 50)),
-        "masked_p90": float(np.percentile(arrays["masked_pct"], 90)),
-        "masked_max": float(arrays["masked_pct"].max()) if arrays["masked_pct"].size else None,
+        "null_pct": float(100.0 * (1 - finite.size / max(n_rows, 1))),
+        "masked_p50": float(np.percentile(arrays["masked_pct"], 50)) if n_rows else None,
+        "masked_p90": float(np.percentile(arrays["masked_pct"], 90)) if n_rows else None,
+        "masked_max": float(arrays["masked_pct"].max()) if n_rows else None,
         "overlap_median_abs_ndvi": float(np.median(overlap_medians)) if overlap_medians else None,
         "overlap_pixels": overlap_pixels,
     }
@@ -374,6 +398,19 @@ def upsert_report(path: Path, rows: list[dict[str, Any]], schema: pa.Schema) -> 
     write_parquet_atomic(table, path)
 
 
+def _present_delta_dates(table_path: Path, config: Config, data_root: Path) -> dict[date, int]:
+    """Return ``{date: row_count}`` currently stored in the ``silver/ndvi`` Delta table."""
+    if not is_delta_table(table_path):
+        return {}
+    con = open_lakehouse_duckdb(config, data_root, load_delta=True)
+    try:
+        scan = delta_scan_sql(table_path)
+        rows = con.execute(f"SELECT date, count(*) FROM {scan} GROUP BY date").fetchall()
+        return {row[0]: int(row[1]) for row in rows if row[0] is not None}
+    finally:
+        con.close()
+
+
 def build(
     dates: Iterable[date],
     config: Config,
@@ -384,21 +421,19 @@ def build(
     grid: Grid,
     verify_checksum: bool = True,
     force: bool = False,
-    adopt: bool = False,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Process dates, skipping valid existing outputs. Returns a run summary.
+    """Process dates into partitioned Delta table ``silver/ndvi`` using ``replaceWhere``.
 
-    Fingerprint-aware skipping:
-      - --force: always rebuild
-      - Fingerprint matches: skip (counted as "skipped")
-      - Fingerprint differs: rebuild (counted as "rebuilt_due_to_input_change")
-      - No fingerprint (legacy file): if --adopt, verify and write fingerprint then skip
-        (counted as "adopted"); else skip and report "unfingerprinted".
+    Delta commit metadata stores ``input_hash`` per date so unchanged dates are
+    skipped cleanly without file-level sidecars.
     """
-    from delta_crops.errors import TransientFailure
-
     ledger = bronze_reader.load_ledger(data_root)
-    expected_rows = int(keep_cells.sum())
+    table_path = ndvi_table_path(data_root)
+    committed = latest_commit_metadata(table_path, "date")
+    present_counts = _present_delta_dates(table_path, config, data_root)
+    resolved_run_id = run_id or make_run_id()
+
     scl_by_year: dict[int, np.ndarray] = {}
     report_rows: list[dict[str, Any]] = []
     overlap_rows: list[dict[str, Any]] = []
@@ -408,6 +443,7 @@ def build(
         "rebuilt_due_to_input_change": 0,
         "unfingerprinted": 0,
         "adopted": 0,
+        "quarantined_rows": 0,
         "failed": 0,
         "errors": [],
     }
@@ -415,65 +451,43 @@ def build(
     dates = list(dates)
 
     for index, day in enumerate(dates, start=1):
-        target = ndvi_path(data_root, day)
-        fp_path = fingerprint_path(data_root, day)
-
-        if not force and is_valid_output(target, expected_rows):
-            stored_fp = read_fingerprint(fp_path)
-            if stored_fp is None and not adopt:
-                summary["unfingerprinted"] += 1
-                print(f"[{index}/{len(dates)}] {day} skip (unfingerprinted)", flush=True)
-                continue
-            # Adoption always verifies checksums, even with --no-verify-checksum.
-            tiles, problems = bronze_reader.assets_for_date(
-                ledger, data_root, day, verify_checksum=verify_checksum or adopt
-            )
-            if adopt and stored_fp is None:
-                if any(not asset.sha256 for bands in tiles.values() for asset in bands.values()):
-                    problems.append("adoption requires a ledger SHA-256 for every asset")
-            if problems or not tiles:
-                summary["failed"] += 1
-                summary["errors"].append(f"{day}: invalid Bronze inputs: {problems}")
-                continue
-            current_fp = compute_fingerprint(tiles, grid, keep_cells, total_px, config)
-            if stored_fp is None:
-                write_fingerprint(fp_path, current_fp)
-                summary["adopted"] += 1
-                print(f"[{index}/{len(dates)}] {day} adopt (verified inputs; wrote fingerprint)", flush=True)
-                continue
-            elif not fingerprints_match(stored_fp, current_fp):
-                # Inputs changed — will rebuild below
-                rebuild_reason = "input changed"
-            else:
-                # Fingerprint matches — skip
-                summary["skipped"] += 1
-                if index % 25 == 0:
-                    print(f"[{index}/{len(dates)}] {day} skip (fingerprint matches)", flush=True)
-                continue
-        else:
-            rebuild_reason = None  # fresh build (no valid output, or force)
-
-        # Need to build (either force, no valid output, or fingerprint mismatch)
+        day_iso = day.isoformat()
         started = time.monotonic()
         try:
-            tiles, problems = bronze_reader.assets_for_date(
-                ledger, data_root, day, verify_checksum=verify_checksum
-            )
+            tiles, problems = bronze_reader.assets_for_date(ledger, data_root, day, verify_checksum=verify_checksum)
             if problems:
                 raise bronze_reader.LedgerError("; ".join(problems))
             if not tiles:
                 raise bronze_reader.LedgerError("no assets in ledger")
+        except bronze_reader.LedgerError as exc:
+            summary["failed"] += 1
+            summary["errors"].append(f"{day}: LedgerError: {exc}")
+            print(f"[{index}/{len(dates)}] {day} FAILED LedgerError: {exc}", flush=True)
+            continue
+
+        current_hash = compute_input_hash(tiles, grid, keep_cells, total_px, config)
+        stored_meta = committed.get(day_iso)
+        stored_hash = stored_meta.get("input_hash") if stored_meta is not None else None
+        rebuild_reason: str | None = None
+
+        if not force and day in present_counts and present_counts[day] > 0:
+            if stored_hash == current_hash:
+                summary["skipped"] += 1
+                if index % 25 == 0:
+                    print(f"[{index}/{len(dates)}] {day} skip (Delta commit metadata matches)", flush=True)
+                continue
+            rebuild_reason = "input changed"
+
+        try:
             outcome = process_date(day, tiles, grid, keep_cells, pixel_mask, total_px, config)
         except bronze_reader.LedgerError as exc:
             summary["failed"] += 1
             summary["errors"].append(f"{day}: LedgerError: {exc}")
             print(f"[{index}/{len(dates)}] {day} FAILED LedgerError: {exc}", flush=True)
             continue
-        except TransientFailure:
+        except (TransientFailure, QualityFailure):
             raise
         except duckdb.IOException as exc:
-            # Real DuckDB file-lock conflict verified as _duckdb.IOException
-            # ("Could not set lock on file ...") in duckdb 2.0.0.
             raise TransientFailure(f"DuckDB I/O failure on {day}") from exc
         except Exception as exc:  # noqa: BLE001 - any other per-date failure is a failed date
             exc_name = type(exc).__name__
@@ -482,27 +496,48 @@ def build(
             print(f"[{index}/{len(dates)}] {day} FAILED {exc_name}: {exc}", flush=True)
             continue
 
-        write_parquet_atomic(outcome.table, target)
+        valid_table, _, dq_metrics = enforce_contract(
+            outcome.table,
+            SILVER_NDVI_CONTRACT,
+            data_root=data_root,
+            run_id=resolved_run_id,
+            year=day.year,
+            partition_key=f"year={day.year}/date={day_iso}",
+            max_quarantine_ratio=config.lakehouse.max_quarantine_ratio,
+        )
+        summary["quarantined_rows"] += dq_metrics.quarantined_rows
 
-        # Write fingerprint for successful build
-        current_fp = compute_fingerprint(tiles, grid, keep_cells, total_px, config)
-        write_fingerprint(fp_path, current_fp)
+        if valid_table.num_rows > 0:
+            write_delta_replace_where(
+                table_path,
+                valid_table,
+                predicate=f"year = {day.year} AND date = '{day_iso}'",
+                partition_by=["year", "zone"],
+                schema=SILVER_NDVI_ARROW,
+                run_id=resolved_run_id,
+                contract_version=SILVER_NDVI_CONTRACT.contract_version,
+                metadata={
+                    "date": day_iso,
+                    "year": str(day.year),
+                    "input_hash": current_hash,
+                    "tiles": outcome.stats["tiles"],
+                },
+            )
+            present_counts[day] = valid_table.num_rows
+            committed[day_iso] = {"date": day_iso, "input_hash": current_hash}
 
         elapsed = time.monotonic() - started
-
-        # Count as rebuilt or fresh build
         if rebuild_reason == "input changed":
             summary["rebuilt_due_to_input_change"] += 1
             print(
                 f"[{index}/{len(dates)}] {day} rebuilt (input changed) "
-                f"tiles={len(tiles)} rows={outcome.stats['rows']} {elapsed:.2f}s",
+                f"tiles={len(tiles)} rows={valid_table.num_rows} {elapsed:.2f}s",
                 flush=True,
             )
         else:
             summary["built"] += 1
             print(
-                f"[{index}/{len(dates)}] {day} built "
-                f"tiles={len(tiles)} rows={outcome.stats['rows']} {elapsed:.2f}s",
+                f"[{index}/{len(dates)}] {day} built tiles={len(tiles)} rows={valid_table.num_rows} {elapsed:.2f}s",
                 flush=True,
             )
 

@@ -104,9 +104,7 @@ def cmd_ingest(args: argparse.Namespace, config: Config) -> int:
         partial_years = set(getattr(args, "allow_partial_weather_year", None) or [])
         for year in _years_between(start, end):
             try:
-                result = bronze.ingest_weather(
-                    config, year, root, allow_partial=year in partial_years
-                )
+                result = bronze.ingest_weather(config, year, root, allow_partial=year in partial_years)
             except TransientFailure:
                 summary["status"] = "failed"
                 raise
@@ -117,11 +115,15 @@ def cmd_ingest(args: argparse.Namespace, config: Config) -> int:
             summary["weather"][str(year)] = result
             print(f"Weather {year}: {result}")
 
+        if bronze.log_path(root).exists():
+            compacted = bronze.compact_log(root, max_quarantine_ratio=config.lakehouse.max_quarantine_ratio)
+            summary["compacted_rows"] = compacted
+
         print(
             f"Done in {time.monotonic() - started:.1f}s: "
             f"{stats['downloaded']} downloaded, {stats['skipped']} skipped, {stats['failed']} failed"
         )
-        print(f"Log: {bronze.log_path(root)}")
+        print(f"Log: {bronze.ingestion_log_path(root)}")
         if stats["failed"] > 0:
             summary["status"] = "failed"
             raise AssetFailure(f"{stats['failed']} asset(s) failed")
@@ -144,25 +146,27 @@ def cmd_weather(args: argparse.Namespace, config: Config) -> int:
             print(f"Weather {year}: FAILED {type(exc).__name__}: {exc}")
             return 1
         print(f"Weather {year}: {result}")
+    if bronze.log_path(root).exists():
+        bronze.compact_log(root, max_quarantine_ratio=config.lakehouse.max_quarantine_ratio)
     return 0
 
 
-def cmd_compact(args: argparse.Namespace, _: Config) -> int:
+def cmd_compact(args: argparse.Namespace, config: Config) -> int:
     root = Path(args.data_dir) if args.data_dir else data_dir()
-    rows = bronze.compact_log(root)
-    print(f"Wrote {rows} rows to {bronze.parquet_path(root)}")
+    rows = bronze.compact_log(root, max_quarantine_ratio=config.lakehouse.max_quarantine_ratio)
+    print(f"Wrote {rows} rows to {bronze.ingestion_log_path(root)}")
     return 0
 
 
 def cmd_status(args: argparse.Namespace, _: Config) -> int:
     root = Path(args.data_dir) if args.data_dir else data_dir()
-    records = bronze.latest_records(bronze.read_records(bronze.log_path(root)))
+    records = bronze.read_ledger(root)
     if not records:
         print("No ingestion records yet.")
         return 0
     by_year: dict[str, list[dict]] = {}
     for record in records.values():
-        year = (record.get("acquired_at") or record["asset_key"])[:4]
+        year = str(record.get("year") or (record.get("acquired_at") or record["asset_key"])[:4])
         by_year.setdefault(year, []).append(record)
     for year in sorted(by_year):
         rows = by_year[year]
@@ -186,7 +190,7 @@ def cmd_verify(args: argparse.Namespace, config: Config) -> int:
         max_cloud_pct=config.quality.max_scene_cloud_pct,
     )
     expected = expected_assets(scenes)
-    records = bronze.latest_records(bronze.read_records(bronze.log_path(root)))
+    records = bronze.read_ledger(root)
     missing: list[str] = []
     for asset_key in sorted(expected):
         record = records.get(asset_key)
@@ -215,24 +219,41 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--end", type=str)
     ingest.add_argument("--no-checksum", action="store_true", help="skip SHA-256 on existing files")
     ingest.add_argument("--workers", type=int, default=4, help="parallel asset downloads")
-    ingest.add_argument("--asset-retries", type=int, default=None,
-                        help="attempts per asset (default: config ingestion.asset_attempts)")
-    ingest.add_argument("--retry-delay", type=float, default=None,
-                        help="retry backoff base in seconds (default: config value)")
-    ingest.add_argument("--summary-json", type=Path, default=None,
-                        help="write a machine-readable ingestion summary here")
-    ingest.add_argument("--allow-partial-weather-year", type=int, action="append", default=None,
-                        help="year whose Open-Meteo response may be short (in-progress season)")
+    ingest.add_argument(
+        "--asset-retries",
+        type=int,
+        default=None,
+        help="attempts per asset (default: config ingestion.asset_attempts)",
+    )
+    ingest.add_argument(
+        "--retry-delay",
+        type=float,
+        default=None,
+        help="retry backoff base in seconds (default: config value)",
+    )
+    ingest.add_argument(
+        "--summary-json",
+        type=Path,
+        default=None,
+        help="write a machine-readable ingestion summary here",
+    )
+    ingest.add_argument(
+        "--allow-partial-weather-year",
+        type=int,
+        action="append",
+        default=None,
+        help="year whose Open-Meteo response may be short (in-progress season)",
+    )
     ingest.set_defaults(func=cmd_ingest)
 
     weather_cmd = sub.add_parser("weather", help="fetch Open-Meteo daily data (no imagery)")
     weather_cmd.add_argument("--year", type=int, default=None)
     weather_cmd.set_defaults(func=cmd_weather)
 
-    compact = sub.add_parser("compact", help="rewrite JSONL log as deduplicated Parquet")
+    compact = sub.add_parser("compact", help="compact JSONL staging into bronze/ingestion_log Delta table")
     compact.set_defaults(func=cmd_compact)
 
-    status = sub.add_parser("status", help="show logged progress from JSONL")
+    status = sub.add_parser("status", help="show logged progress from Delta ledger and JSONL staging")
     status.add_argument("--year", type=int)
     status.set_defaults(func=cmd_status)
 
@@ -244,7 +265,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from delta_crops.errors import AssetFailure, TransientFailure
+    from delta_crops.errors import AssetFailure, QualityFailure, TransientFailure
+
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
@@ -252,6 +274,9 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.config)
     try:
         return args.func(args, config)
+    except QualityFailure as exc:
+        print(f"Contract gate failure: {exc}")
+        return 10
     except AssetFailure as exc:
         print(f"Asset failure: {exc}")
         return 4

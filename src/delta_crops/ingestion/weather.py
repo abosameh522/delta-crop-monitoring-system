@@ -29,8 +29,11 @@ def build_params(lat: float, lon: float, start: date, end: date) -> dict[str, An
     }
 
 
-def fetch_daily(lat: float, lon: float, start: date, end: date, timeout: int = 60, allow_partial: bool = False) -> dict[str, Any]:
+def fetch_daily(
+    lat: float, lon: float, start: date, end: date, timeout: int = 60, allow_partial: bool = False
+) -> dict[str, Any]:
     from delta_crops.errors import TransientFailure
+
     try:
         response = requests.get(ARCHIVE_URL, params=build_params(lat, lon, start, end), timeout=timeout)
         response.raise_for_status()

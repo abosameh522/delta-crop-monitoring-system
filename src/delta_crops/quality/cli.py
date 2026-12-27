@@ -1,4 +1,5 @@
 """Run Silver quality checks: python -m delta_crops.quality.cli."""
+
 from __future__ import annotations
 
 import argparse
@@ -15,16 +16,13 @@ def _summary(report: dict) -> dict:
     return {
         "status": report.get("status", "unknown"),
         "run_id": report.get("run_id"),
+        "storage_format": report.get("storage_format"),
+        "contract_version": report.get("contract_version"),
+        "dq_audit_log": report.get("dq_audit_log"),
         "expected_ledger_dates": report.get("expected_ledger_dates"),
         "total_rows": report.get("total_rows", 0),
-        "alerts": sum(
-            c["count"] > 0 and c["severity"] == "alert" for c in report.get("checks", [])
-        ),
-        "failed_checks": [
-            c["check"]
-            for c in report.get("checks", [])
-            if c["severity"] == "critical" and c["count"]
-        ],
+        "alerts": sum(c["count"] > 0 and c["severity"] == "alert" for c in report.get("checks", [])),
+        "failed_checks": [c["check"] for c in report.get("checks", []) if c["severity"] == "critical" and c["count"]],
         "report": report.get("report_path"),
     }
 
@@ -55,15 +53,17 @@ def main(argv: list[str] | None = None) -> int:
         if report_path and Path(report_path).is_file():
             payload = _summary(json.loads(Path(report_path).read_text()))
         _write_summary(summary_path, payload)
-        return 10
+        return QualityFailure.exit_code
     except ValueError as error:
         print(str(error))
         _write_summary(summary_path, {"status": "failed", "error": str(error)})
         return 1
     report = json.loads(path.read_text())
     alerts = sum(c["count"] > 0 and c["severity"] == "alert" for c in report["checks"])
-    print(f"Quality PASSED: {report['expected_ledger_dates']} ledger dates, "
-          f"{report.get('total_rows', 0):,} rows; {alerts} alert checks")
+    print(
+        f"Quality PASSED: {report['expected_ledger_dates']} ledger dates, "
+        f"{report.get('total_rows', 0):,} rows; {alerts} alert checks"
+    )
     print(f"Seconds: {report['timings']['total_seconds']:.3f}; report: {path}")
     _write_summary(summary_path, {**_summary(report), "report": str(path)})
     return 0

@@ -1,4 +1,5 @@
 """Persist quality evidence before returning or raising a critical failure."""
+
 from __future__ import annotations
 
 import json

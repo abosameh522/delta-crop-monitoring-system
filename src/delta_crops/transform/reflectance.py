@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 
 #: Earth Search L2A DN -> reflectance. Scale only: the advertised -0.1 offset is
-#: already applied in the pixels of this collection (PROJECT.md §3.3).
+#: already applied in the pixels of this collection (Element84/earth-search#71).
 REFLECTANCE_SCALE = 0.0001
 
 

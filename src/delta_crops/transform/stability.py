@@ -1,8 +1,9 @@
 """Candidate cross-era stable targets (water / bare desert) inside the AOI.
 
-The Phase 3 plan asks for a 1 km box that is >= 90 % one class. The Nile Delta
-may not contain one, so this module only *measures* candidates; the box is frozen
-in config/aoi.yaml by a human decision, never chosen silently by the code.
+Cross-era radiometric stability checks look for a 1 km box that is >= 90 % one
+class. The Nile Delta may not contain one, so this module only *measures*
+candidates; the box is frozen in config/aoi.yaml by a human decision, never
+chosen silently by the code.
 """
 
 from __future__ import annotations
@@ -19,12 +20,7 @@ def survey(classes: np.ndarray, pixel_mask: np.ndarray, class_code: int, box_px:
     counts = np.pad(target, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
     if box_px <= 0 or box_px >= min(target.shape):
         raise ValueError(f"box_px {box_px} outside array shape {target.shape}")
-    box = (
-        counts[box_px:, box_px:]
-        - counts[:-box_px, box_px:]
-        - counts[box_px:, :-box_px]
-        + counts[:-box_px, :-box_px]
-    )
+    box = counts[box_px:, box_px:] - counts[:-box_px, box_px:] - counts[box_px:, :-box_px] + counts[:-box_px, :-box_px]
     share = box / float(box_px * box_px)
     row, col = np.unravel_index(int(np.argmax(share)), share.shape)
     in_aoi = int(pixel_mask[row : row + box_px, col : col + box_px].sum())

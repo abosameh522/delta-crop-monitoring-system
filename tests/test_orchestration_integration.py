@@ -1,36 +1,61 @@
-"""Phase 6a step 8b: real CLI end-to-end integration test.
+"""Real CLI end-to-end integration test over the Delta Lake medallion pipeline.
 
 The four CLI ``main()`` functions run unchanged. Only the three network
 boundaries are mocked: STAC search, remote raster window reads, and Open-Meteo.
-Everything else (Bronze COG writes, Silver NDVI, quality, Gold builds, the run
-log) is the real code on a tiny temporary lake.
+Everything else (Bronze COG writes and Delta ledger, Silver Delta NDVI, quality,
+Gold Delta builds including feature and summary marts, Delta audit logging,
+idempotent backfill replay, and lakehouse maintenance) is real local I/O.
 """
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 import yaml
 from prefect.testing.utilities import prefect_test_harness
 
 from delta_crops.config import load_config
+from delta_crops.contracts.audit import read_pipeline_runs
+from delta_crops.contracts.schemas import (
+    SILVER_CELLS_ARROW,
+    SILVER_ORBITS_ARROW,
+    SILVER_WEATHER_ARROW,
+)
+from delta_crops.engine.delta_io import (
+    is_delta_table,
+    read_delta_version,
+    table_version,
+    write_delta,
+    write_delta_replace_where,
+)
+from delta_crops.gold.orbits import orbits_table_path
 from delta_crops.gold.weekly import iso_week_start
 from delta_crops.ingestion import bronze, weather
 from delta_crops.ingestion.earth_search import Scene
-from delta_crops.orchestration.flow import scheduled_flow
-from delta_crops.transform.grid import aoi_polygon, cell_ids, cell_mask, make_grid
-from delta_crops.transform.silver import ndvi_path
+from delta_crops.orchestration.flow import ELT_FLOW_NAME, lakehouse_elt_flow, lakehouse_maintenance_flow
+from delta_crops.transform.cells import cells_path
+from delta_crops.transform.grid import (
+    aoi_polygon,
+    cell_block_5km_ids,
+    cell_ids,
+    cell_mask,
+    cell_zones,
+    centroid_lonlat,
+    make_grid,
+)
+from delta_crops.transform.silver import ndvi_table_path
+from delta_crops.transform.weather import weather_table_path
 
 pytestmark = pytest.mark.flow
 
 SEASON_YEAR = 2027
-IMAGERY_DAYS = (11, 13, 16)          # ISO week 19 of 2027
-WEATHER_DAYS = range(10, 17)         # season starts 10 May; 17 May is missing -> in progress
+IMAGERY_DAYS = (11, 13, 16)  # ISO week 19 of 2027
+WEATHER_DAYS = range(10, 17)  # season starts 10 May; 17 May is missing -> in progress
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -55,37 +80,82 @@ def _write_config(path: Path) -> None:
 
 
 def _write_fixtures(root: Path, config) -> None:
-    """cells.parquet, Silver weather and the orbit cache; no network required."""
+    """Silver Delta cells, weather, and orbits fixtures; no network required."""
     grid = make_grid(config.bbox)
     keep = cell_mask(grid, aoi_polygon(config.bbox))
-    cells = pa.table({
-        "cell_id": pa.array(cell_ids(grid)[keep.ravel()], pa.int32()),
-        "is_cropland": pa.array(np.ones(int(keep.sum()), dtype=bool)),
-    })
-    (root / "silver").mkdir(parents=True, exist_ok=True)
-    pq.write_table(cells, root / "silver" / "cells.parquet")
+    keep_flat = keep.ravel()
+    lon, lat = centroid_lonlat(grid)
+    rows_idx = np.repeat(np.arange(grid.nrows, dtype=np.int16), grid.ncols)[keep_flat]
+    cols_idx = np.tile(np.arange(grid.ncols, dtype=np.int16), grid.nrows)[keep_flat]
+    n_kept = int(keep_flat.sum())
+    cells_table = pa.Table.from_arrays(
+        [
+            pa.array(cell_ids(grid)[keep_flat], pa.int32()),
+            pa.array(rows_idx, pa.int16()),
+            pa.array(cols_idx, pa.int16()),
+            pa.array(lon.reshape(grid.shape).ravel()[keep_flat], pa.float64()),
+            pa.array(lat.reshape(grid.shape).ravel()[keep_flat], pa.float64()),
+            pa.array(np.ones(n_kept, dtype="float32"), pa.float32()),
+            pa.array(np.ones(n_kept, dtype=bool), pa.bool_()),
+            pa.array(np.full(n_kept, 40, dtype="int16"), pa.int16()),
+            pa.array(cell_block_5km_ids(grid)[keep_flat], pa.int32()),
+            pa.array(cell_zones(grid)[keep_flat].tolist(), pa.string()),
+        ],
+        schema=SILVER_CELLS_ARROW,
+    )
+    write_delta(cells_path(root), cells_table, mode="overwrite", schema=SILVER_CELLS_ARROW)
 
     days = [date(SEASON_YEAR, 5, day) for day in WEATHER_DAYS]
-    pq.write_table(
-        pa.table({
-            "date": pa.array(days, pa.date32()),
-            "temp_max_c": pa.array([35.0] * len(days), pa.float32()),
-            "temp_min_c": pa.array([22.0] * len(days), pa.float32()),
-            "precip_mm": pa.array([0.0] * len(days), pa.float32()),
-            "solar_mj_m2": pa.array([25.0] * len(days), pa.float32()),
-        }),
-        root / "silver" / "weather.parquet",
+    weather_table = pa.Table.from_pylist(
+        [
+            dict(
+                date=day,
+                year=SEASON_YEAR,
+                tmax_c=35.0,
+                tmin_c=22.0,
+                tmean_c=28.5,
+                precip_mm=0.0,
+                et0_mm=6.0,
+                vpd_kpa_max=2.5,
+            )
+            for day in days
+        ],
+        schema=SILVER_WEATHER_ARROW,
+    )
+    write_delta_replace_where(
+        weather_table_path(root),
+        weather_table,
+        predicate=f"year = {SEASON_YEAR}",
+        partition_by=["year"],
+        schema=SILVER_WEATHER_ARROW,
     )
 
+    now = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
     orbit_days = [date(SEASON_YEAR, 5, day) for day in IMAGERY_DAYS]
-    cache = root / "silver" / "_cache" / "orbits.parquet"
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(
-        pa.table({
-            "date": pa.array(orbit_days, pa.date32()),
-            "relative_orbit": pa.array([21] * len(orbit_days), pa.int16()),
-        }),
-        cache,
+    orbits_table = pa.Table.from_pylist(
+        [
+            dict(
+                date=day,
+                year=SEASON_YEAR,
+                relative_orbit=21,
+                orbit_label="R021",
+                sensing_time_utc="08:51",
+                tile_mix="36RTV",
+                n_tiles=1,
+                cloud_cover=1.0,
+                processing_baseline="05.00",
+                fetched_at_utc=now,
+            )
+            for day in orbit_days
+        ],
+        schema=SILVER_ORBITS_ARROW,
+    )
+    write_delta_replace_where(
+        orbits_table_path(root),
+        orbits_table,
+        predicate=f"year = {SEASON_YEAR}",
+        partition_by=["year"],
+        schema=SILVER_ORBITS_ARROW,
     )
 
 
@@ -98,10 +168,7 @@ def _scene(day: int) -> Scene:
         acquired=acquired,
         baseline=(5, 0),
         cloud_cover=1.0,
-        hrefs={
-            band: f"https://example.test/{item_id}/{band}.tif"
-            for band in ("B04", "B08", "SCL")
-        },
+        hrefs={band: f"https://example.test/{item_id}/{band}.tif" for band in ("B04", "B08", "SCL")},
     )
 
 
@@ -112,7 +179,7 @@ def _weather_payload() -> dict:
             "time": days,
             "temperature_2m_max": [35.0] * len(days),
             "temperature_2m_min": [22.0] * len(days),
-            "temperature_2m_mean": [28.0] * len(days),
+            "temperature_2m_mean": [28.5] * len(days),
             "precipitation_sum": [0.0] * len(days),
             "shortwave_radiation_sum": [25.0] * len(days),
         }
@@ -120,7 +187,7 @@ def _weather_payload() -> dict:
 
 
 def _patch_network(monkeypatch, config):
-    """Mock only STAC search, remote raster reads and the Open-Meteo request."""
+    """Mock only STAC search, remote raster reads, and the Open-Meteo request."""
     from delta_crops.ingestion import cli as ingest_cli
 
     grid = make_grid(config.bbox)
@@ -151,8 +218,10 @@ def _wrap_mains(monkeypatch, calls: dict[str, list[list[str]]]) -> None:
     from delta_crops.transform import cli as transform_cli
 
     for name, module in (
-        ("ingest", ingest_cli), ("silver", transform_cli),
-        ("quality", quality_cli), ("gold", gold_cli),
+        ("ingest", ingest_cli),
+        ("silver", transform_cli),
+        ("quality", quality_cli),
+        ("gold", gold_cli),
     ):
         original = module.main
 
@@ -163,23 +232,23 @@ def _wrap_mains(monkeypatch, calls: dict[str, list[list[str]]]) -> None:
         monkeypatch.setattr(module, "main", wrapper)
 
 
-def _run(root: Path, config_path: Path):
-    return scheduled_flow(
+def _run(root: Path, config_path: Path, **kwargs):
+    return lakehouse_elt_flow(
         data_dir=str(root),
         config_path=str(config_path),
         retries=3,
         retry_delays=[0.0, 0.0, 0.0],
+        **kwargs,
     )
 
 
-def _run_log(root: Path) -> list[dict]:
-    import json
+def _audit_runs(root: Path) -> list[dict]:
+    rows = read_pipeline_runs(root).to_pylist()
+    rows.sort(key=lambda row: (row["started_at_utc"], row["run_id"]))
+    return rows
 
-    path = root / "_logs" / "pipeline_runs.jsonl"
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-
-def test_real_four_cli_pipeline_is_idempotent(monkeypatch, tmp_path):
+def test_real_four_cli_pipeline_backfill_and_maintenance(monkeypatch, tmp_path):
     config_path = tmp_path / "aoi.yaml"
     _write_config(config_path)
     config = load_config(config_path)
@@ -189,29 +258,40 @@ def test_real_four_cli_pipeline_is_idempotent(monkeypatch, tmp_path):
     calls: dict[str, list[list[str]]] = {}
     _wrap_mains(monkeypatch, calls)
 
-    assert _run(tmp_path, config_path)["status"] == "ok"
-    first = _run_log(tmp_path)[-1]
+    first_result = _run(tmp_path, config_path, mode="incremental")
+    assert first_result["status"] == "ok"
+    first = first_result["record"]
 
     # All four real tasks ran with the flow's flags.
     assert set(calls) == {"ingest", "silver", "quality", "gold"}
     assert "--no-checksum" in calls["ingest"][0]
     assert ["--allow-partial-weather-year", str(SEASON_YEAR)] == calls["ingest"][0][
-        calls["ingest"][0].index("--allow-partial-weather-year"):
-        calls["ingest"][0].index("--allow-partial-weather-year") + 2
+        calls["ingest"][0].index("--allow-partial-weather-year") : calls["ingest"][0].index(
+            "--allow-partial-weather-year"
+        )
+        + 2
     ]
     assert "--no-verify-checksum" in calls["silver"][0]
     assert any("build" in argv for argv in calls["gold"])
     assert any("verify" in argv for argv in calls["gold"])
     assert all("--summary-json" in argv for argv in calls["ingest"] + calls["silver"])
 
-    # Real Silver and Gold outputs exist.
-    for day in IMAGERY_DAYS:
-        assert ndvi_path(tmp_path, date(SEASON_YEAR, 5, day)).is_file()
-    for table in ("weekly_ndvi", "weekly_weather", "ndvi_anomaly"):
-        assert list((tmp_path / "gold" / table / f"year={SEASON_YEAR}").glob("*.parquet"))
+    # Real Bronze, Silver, and Gold Delta tables exist with zero sidecars or JSONL logs.
+    assert is_delta_table(bronze.ingestion_log_path(tmp_path))
+    assert is_delta_table(ndvi_table_path(tmp_path))
+    for table in (
+        "weekly_ndvi",
+        "weekly_weather",
+        "ndvi_anomaly",
+        "crop_stress_features",
+        "regional_seasonal_summary",
+    ):
+        assert is_delta_table(tmp_path / "gold" / table)
+    assert not list(tmp_path.rglob("*.fingerprint.json"))
+    assert not (tmp_path / "_logs" / "pipeline_runs.jsonl").exists()
     assert iso_week_start(date(SEASON_YEAR, 5, 16)) == date(SEASON_YEAR, 5, 10)
 
-    # Real counts in the run log.
+    # Real counts in the run record and Delta audit table.
     assert first["status"] == "ok"
     assert first["ingest"]["new"] == len(IMAGERY_DAYS) * 3
     assert first["ingest"]["skipped"] == 0
@@ -223,14 +303,16 @@ def test_real_four_cli_pipeline_is_idempotent(monkeypatch, tmp_path):
     assert first["gold"]["tables"]["weekly_ndvi"]["built"] == 1
     assert first["gold"]["tables"]["weekly_weather"]["built"] == 1
     assert first["gold"]["tables"]["ndvi_anomaly"]["built"] == 1
+    assert first["gold"]["tables"]["crop_stress_features"]["built"] == 1
+    assert first["gold"]["tables"]["regional_seasonal_summary"]["built"] == 1
     assert first["gold_verify"] == "ok"
-    assert first["bronze_verify"] == "not_run"
 
-    # Second run: bundled answer from the ledger and verified fingerprints only.
+    # Second run (incremental): answered from Delta ledger and commit metadata.
     read_calls.clear()
     calls.clear()
-    assert _run(tmp_path, config_path)["status"] == "ok"
-    second = _run_log(tmp_path)[-1]
+    second_result = _run(tmp_path, config_path, mode="incremental")
+    assert second_result["status"] == "ok"
+    second = second_result["record"]
 
     assert read_calls == []
     assert second["ingest"]["new"] == 0
@@ -242,4 +324,46 @@ def test_real_four_cli_pipeline_is_idempotent(monkeypatch, tmp_path):
     assert second["gold"]["tables"]["weekly_ndvi"]["skipped"] == 1
     assert second["gold"]["tables"]["weekly_weather"]["skipped"] == 1
     assert second["gold"]["tables"]["ndvi_anomaly"]["skipped"] == 1
+    assert second["gold"]["tables"]["crop_stress_features"]["skipped"] == 1
+    assert second["gold"]["tables"]["regional_seasonal_summary"]["skipped"] == 1
     assert second["quality"]["status"] == "passed"
+
+    # Third run (explicit backfill replay): advances Delta versions with zero duplicates.
+    ndvi_v_before = table_version(ndvi_table_path(tmp_path))
+    features_v_before = table_version(tmp_path / "gold" / "crop_stress_features")
+    ndvi_rows_before = read_delta_version(ndvi_table_path(tmp_path)).num_rows
+    features_rows_before = read_delta_version(tmp_path / "gold" / "crop_stress_features").num_rows
+
+    replay_result = _run(tmp_path, config_path, years=[SEASON_YEAR], mode="backfill")
+    assert replay_result["status"] == "ok"
+    assert replay_result["mode"] == "backfill"
+    assert replay_result["record"]["silver"]["built"] == len(IMAGERY_DAYS)
+    assert replay_result["record"]["gold"]["tables"]["crop_stress_features"]["built"] == 1
+    assert table_version(ndvi_table_path(tmp_path)) > ndvi_v_before
+    assert table_version(tmp_path / "gold" / "crop_stress_features") > features_v_before
+
+    ndvi_after = read_delta_version(ndvi_table_path(tmp_path))
+    features_after = read_delta_version(tmp_path / "gold" / "crop_stress_features")
+    assert ndvi_after.num_rows == ndvi_rows_before
+    assert features_after.num_rows == features_rows_before
+    ndvi_keys = {(row["cell_id"], row["date"]) for row in ndvi_after.to_pylist()}
+    assert len(ndvi_keys) == ndvi_rows_before
+
+    # Fourth step: maintenance flow compacts/Z-orders, dry-run vacuums, and reports health.
+    maint_result = lakehouse_maintenance_flow(
+        data_dir=str(tmp_path),
+        config_path=str(config_path),
+        retention_hours=0,
+        dry_run_vacuum=True,
+        enforce_retention_duration=False,
+    )
+    assert maint_result["status"] == "ok"
+    assert maint_result["optimize"]["silver/ndvi"]["z_order_columns"] == ["cell_id", "date"]
+    assert maint_result["optimize"]["gold/crop_stress_features"]["z_order_columns"] == ["cell_id", "week_start"]
+    assert maint_result["health"]["tables"]["gold/regional_seasonal_summary"]["exists"] is True
+
+    runs = _audit_runs(tmp_path)
+    assert len(runs) == 4
+    assert [row["mode"] for row in runs] == ["incremental", "incremental", "backfill", "maintenance"]
+    assert all(row["flow_name"] == ELT_FLOW_NAME and row["status"] == "ok" for row in runs)
+    assert json.loads(runs[-1]["tasks_json"])["health"]["status"] == "ok"

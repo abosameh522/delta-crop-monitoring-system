@@ -1,4 +1,4 @@
-"""Offline tests for Phase 2 ingestion logic."""
+"""Offline tests for Bronze ingestion logic and partitioned Delta ledger compaction."""
 
 from __future__ import annotations
 
@@ -8,13 +8,15 @@ from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
 import pytest
 import rasterio
 from pystac import Item
 from rasterio.errors import CRSError, RasterioIOError
 
 from delta_crops.config import load_config
+from delta_crops.contracts.audit import read_dq_audit_log
+from delta_crops.contracts.schemas import BRONZE_INGESTION_LOG_ARROW
+from delta_crops.engine.delta_io import is_delta_table, read_delta_version, table_version
 from delta_crops.errors import AssetFailure
 from delta_crops.ingestion import bronze, weather
 from delta_crops.ingestion.earth_search import (
@@ -171,10 +173,11 @@ def test_latest_record_wins_for_same_asset_key() -> None:
     assert bronze.latest_records(records)["x:B04"]["bytes"] == 99
 
 
-def test_compact_log_deduplicates_and_writes_parquet(tmp_path: Path) -> None:
+def test_compact_log_deduplicates_and_writes_partitioned_delta(tmp_path: Path) -> None:
     log = bronze.log_path(tmp_path)
     base = {
         "asset_key": "S2A_36RTV_20230715_0_L2A:B04",
+        "year": 2023,
         "ingested_at_utc": "2026-11-10T12:00:00+00:00",
         "source": "earth-search",
         "collection": "sentinel-2-l2a",
@@ -196,15 +199,124 @@ def test_compact_log_deduplicates_and_writes_parquet(tmp_path: Path) -> None:
     }
     bronze.append_record(log, {**base, "bytes": 10})
     bronze.append_record(log, {**base, "bytes": 11, "asset_key": "S2A_36RTV_20230715_0_L2A:B04"})
-    first_key = "S2A_36RUV_20230715_0_L2A:B04"
-    bronze.append_record(log, {**base, "asset_key": first_key, "tile": "36RUV"})
+    second_key = "S2A_36RUV_20230715_0_L2A:B04"
+    bronze.append_record(log, {**base, "asset_key": second_key, "tile": "36RUV"})
+    y2024_key = "S2A_36RTV_20240610_0_L2A:B04"
+    bronze.append_record(
+        log,
+        {
+            **base,
+            "asset_key": y2024_key,
+            "year": 2024,
+            "item_id": "S2A_36RTV_20240610_0_L2A",
+            "acquired_at": "2024-06-10T08:51:41+00:00",
+        },
+    )
 
     rows = bronze.compact_log(tmp_path)
-    table = pq.read_table(bronze.parquet_path(tmp_path)).to_pylist()
+    delta_dir = bronze.ingestion_log_path(tmp_path)
+    assert is_delta_table(delta_dir)
+    assert (delta_dir / "year=2023").is_dir()
+    assert (delta_dir / "year=2024").is_dir()
 
-    assert rows == 2
-    assert {row["asset_key"] for row in table} == {"S2A_36RTV_20230715_0_L2A:B04", first_key}
-    assert next(row for row in table if row["tile"] == "36RTV")["bytes"] == 11
+    table = read_delta_version(delta_dir).cast(BRONZE_INGESTION_LOG_ARROW)
+    records = table.to_pylist()
+    assert rows == 3 and len(records) == 3
+    assert {row["asset_key"] for row in records} == {
+        "S2A_36RTV_20230715_0_L2A:B04",
+        second_key,
+        y2024_key,
+    }
+    assert next(row for row in records if row["tile"] == "36RTV" and row["year"] == 2023)["bytes"] == 11
+
+    v_before = table_version(delta_dir)
+    # Replaying compaction must be idempotent: zero duplicates and Delta version advances cleanly.
+    rows_replay = bronze.compact_log(tmp_path)
+    assert rows_replay == 3
+    assert table_version(delta_dir) > v_before
+    replayed = read_delta_version(delta_dir).cast(BRONZE_INGESTION_LOG_ARROW).to_pylist()
+    assert len(replayed) == 3
+    assert len({row["asset_key"] for row in replayed}) == 3
+
+    audit = read_dq_audit_log(tmp_path, dataset="bronze/ingestion_log").to_pylist()
+    assert len(audit) >= 2
+    assert all(entry["status"] == "passed" for entry in audit)
+    assert not list(tmp_path.rglob("*.fingerprint.json"))
+
+
+def test_compact_log_quarantines_invalid_bronze_row_and_commits_valid_rows(tmp_path: Path) -> None:
+    log = bronze.log_path(tmp_path)
+    for idx in range(5):
+        bronze.append_record(
+            log,
+            {
+                "asset_key": f"S2A_36RTV_2023071{idx}_0_L2A:B04",
+                "year": 2023,
+                "ingested_at_utc": "2026-11-10T12:00:00+00:00",
+                "source": "earth-search",
+                "collection": "sentinel-2-l2a",
+                "item_id": f"S2A_36RTV_2023071{idx}_0_L2A",
+                "tile": "36RTV",
+                "acquired_at": f"2023-07-1{idx}T08:51:41+00:00",
+                "band": "B04",
+                "path": f"bronze/x_{idx}.tif",
+                "bytes": -5 if idx == 0 else 100,  # negative bytes violates contract
+                "sha256": "abc",
+                "cloud_cover": 1.0,
+                "processing_baseline": "05.09",
+                "boa_offset_applied": True,
+                "stac_href": "https://example.test/x.tif",
+                "nodata_pct": 0.0,
+                "resolution_m": 10.0,
+                "duration_s": 1.0,
+                "http_requests": 1,
+            },
+        )
+    written = bronze.compact_log(tmp_path, run_id="bronze_q_run")
+    assert written == 4
+    rows = read_delta_version(bronze.ingestion_log_path(tmp_path)).cast(BRONZE_INGESTION_LOG_ARROW).to_pylist()
+    assert len(rows) == 4
+    audit = read_dq_audit_log(tmp_path, run_id="bronze_q_run", dataset="bronze/ingestion_log").to_pylist()
+    assert len(audit) == 1
+    assert audit[0]["quarantined_rows"] == 1
+    assert audit[0]["status"] == "quarantined"
+    assert list((tmp_path / "quarantine" / "bronze" / "ingestion_log").rglob("*.parquet"))
+
+
+def test_ingestion_cli_compact_and_status(tmp_path: Path, capsys) -> None:
+    from delta_crops.ingestion import cli as ingest_cli
+
+    log = bronze.log_path(tmp_path)
+    bronze.append_record(
+        log,
+        {
+            "asset_key": "S2A_36RTV_20230715_0_L2A:B04",
+            "year": 2023,
+            "ingested_at_utc": "2026-11-10T12:00:00+00:00",
+            "source": "earth-search",
+            "collection": "sentinel-2-l2a",
+            "item_id": "S2A_36RTV_20230715_0_L2A",
+            "tile": "36RTV",
+            "acquired_at": "2023-07-15T08:51:41+00:00",
+            "band": "B04",
+            "path": "bronze/x.tif",
+            "bytes": 1000,
+            "sha256": "abc",
+            "cloud_cover": 1.0,
+            "processing_baseline": "05.09",
+            "boa_offset_applied": True,
+            "stac_href": "https://example.test/x.tif",
+            "nodata_pct": 0.5,
+            "resolution_m": 10.0,
+            "duration_s": 0.2,
+            "http_requests": 1,
+        },
+    )
+    assert ingest_cli.main(["--data-dir", str(tmp_path), "compact"]) == 0
+    assert ingest_cli.main(["--data-dir", str(tmp_path), "status", "--year", "2023"]) == 0
+    out = capsys.readouterr().out
+    assert "Wrote 1 rows" in out
+    assert "2023: 1 assets" in out
 
 
 def test_write_cog_roundtrips_pixels_without_overviews(tmp_path: Path) -> None:
@@ -254,7 +366,7 @@ def _days(start: date, end: date):
         day = day.fromordinal(day.toordinal() + 1)
 
 
-# ─── Phase 6a step 7: official RasterioIOError retry, no broad wrapping ───
+# ─── RasterioIOError retry policy, no broad wrapping ───
 
 CONFIG = load_config()
 
@@ -296,9 +408,7 @@ def test_rasterio_io_error_twice_then_success_ingests_one_asset(tmp_path, monkey
 
     monkeypatch.setattr(bronze, "read_window", flaky)
     monkeypatch.setattr(bronze, "write_cog", fake_write)
-    stats = bronze.ingest_scenes(
-        [scene], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0
-    )
+    stats = bronze.ingest_scenes([scene], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0)
 
     assert stats["downloaded"] == 1 and stats["failed"] == 0
     assert len(calls) == 3
@@ -317,9 +427,7 @@ def test_rasterio_io_error_exhausts_three_attempts_and_reports(tmp_path, monkeyp
 
     monkeypatch.setattr(bronze, "read_window", always_fails)
     with pytest.raises(AssetFailure):
-        bronze.ingest_scenes(
-            [scene], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0
-        )
+        bronze.ingest_scenes([scene], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0)
 
     assert len(calls) == 3
     assert not bronze._bronze_raster_path(tmp_path, scene, "B04").exists()
@@ -339,9 +447,7 @@ def test_crse_error_is_not_retried(tmp_path, monkeypatch):
 
     monkeypatch.setattr(bronze, "read_window", bad_crs)
     with pytest.raises(AssetFailure):
-        bronze.ingest_scenes(
-            [make_scene()], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0
-        )
+        bronze.ingest_scenes([make_scene()], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0)
     assert len(calls) == 1
 
 
@@ -359,10 +465,19 @@ def test_one_failed_asset_does_not_stop_others_and_cli_exits_4(tmp_path, monkeyp
     from delta_crops.ingestion import cli
 
     monkeypatch.setattr(cli, "search_scenes", lambda **kwargs: [scene])
-    code = cli.main([
-        "--data-dir", str(tmp_path), "ingest", "--year", "2023",
-        "--workers", "1", "--retry-delay", "0",
-    ])
+    code = cli.main(
+        [
+            "--data-dir",
+            str(tmp_path),
+            "ingest",
+            "--year",
+            "2023",
+            "--workers",
+            "1",
+            "--retry-delay",
+            "0",
+        ]
+    )
 
     assert code == 4
     assert bronze._bronze_raster_path(tmp_path, scene, "B08").is_file()
@@ -383,9 +498,7 @@ def test_write_exception_leaves_no_tmp_final_file_or_ledger(tmp_path, monkeypatc
 
     monkeypatch.setattr(bronze, "write_cog", broken_write)
     with pytest.raises(AssetFailure):
-        bronze.ingest_scenes(
-            [scene], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0
-        )
+        bronze.ingest_scenes([scene], CONFIG.bbox, CONFIG, tmp_path, workers=1, retry_base_delay_s=0.0)
 
     assert not bronze._bronze_raster_path(tmp_path, scene, "B04").exists()
     assert not list(tmp_path.rglob("*.tmp"))
@@ -404,8 +517,13 @@ def test_scheduled_rerun_skips_from_ledger_and_size_without_downloading(tmp_path
     monkeypatch.setattr(bronze, "read_window", read)
     monkeypatch.setattr(bronze, "write_cog", fake_write)
     first = bronze.ingest_scenes(
-        [scene], CONFIG.bbox, CONFIG, tmp_path, verify_checksum=False,
-        workers=1, retry_base_delay_s=0.0,
+        [scene],
+        CONFIG.bbox,
+        CONFIG,
+        tmp_path,
+        verify_checksum=False,
+        workers=1,
+        retry_base_delay_s=0.0,
     )
     assert first["downloaded"] == 1
 
@@ -414,14 +532,19 @@ def test_scheduled_rerun_skips_from_ledger_and_size_without_downloading(tmp_path
     target.write_bytes(b"y" * 32)
     calls.clear()
     second = bronze.ingest_scenes(
-        [scene], CONFIG.bbox, CONFIG, tmp_path, verify_checksum=False,
-        workers=1, retry_base_delay_s=0.0,
+        [scene],
+        CONFIG.bbox,
+        CONFIG,
+        tmp_path,
+        verify_checksum=False,
+        workers=1,
+        retry_base_delay_s=0.0,
     )
     assert second["skipped"] == 1 and second["downloaded"] == 0
     assert calls == []
 
 
-# ─── Phase 6a step 8: partial weather for an in-progress season ───
+# ─── Partial weather for an in-progress season ───
 
 
 def test_in_progress_weather_partial_is_stored_and_non_blocking(tmp_path, monkeypatch):
@@ -456,10 +579,19 @@ def test_ingest_cli_wires_partial_weather_only_for_listed_year(tmp_path, monkeyp
 
     monkeypatch.setattr(bronze, "ingest_weather", fake_weather)
     summary = tmp_path / "summary.json"
-    code = cli.main([
-        "--data-dir", str(tmp_path), "ingest", "--year", "2027",
-        "--allow-partial-weather-year", "2027", "--summary-json", str(summary),
-    ])
+    code = cli.main(
+        [
+            "--data-dir",
+            str(tmp_path),
+            "ingest",
+            "--year",
+            "2027",
+            "--allow-partial-weather-year",
+            "2027",
+            "--summary-json",
+            str(summary),
+        ]
+    )
 
     assert code == 0
     assert seen == {2027: True}

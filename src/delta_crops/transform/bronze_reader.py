@@ -19,7 +19,7 @@ from rasterio.enums import Resampling
 from rasterio.warp import reproject
 
 from delta_crops.config import BBox
-from delta_crops.ingestion.bronze import read_records
+from delta_crops.ingestion.bronze import read_ledger
 from delta_crops.ingestion.earth_search import baseline_key
 from delta_crops.ingestion.raster import GDAL_ENV, window_for_bbox
 
@@ -48,12 +48,8 @@ def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
 
 
 def load_ledger(data_root: Path) -> dict[str, dict[str, Any]]:
-    """Latest record per asset_key, read from the append-only JSONL."""
-    records = read_records(data_root / "bronze" / "_logs" / "ingestion_log.jsonl")
-    index: dict[str, dict[str, Any]] = {}
-    for record in records:
-        index[record["asset_key"]] = record
-    return index
+    """Latest record per asset_key from ``bronze/ingestion_log`` Delta plus JSONL staging."""
+    return read_ledger(data_root)
 
 
 def imagery_dates(ledger: dict[str, dict[str, Any]]) -> list[date]:
@@ -81,11 +77,16 @@ def assets_for_date(
     problems: list[str] = []
     selected: dict[tuple[str, str], dict[str, Any]] = {}
     for record in ledger.values():
-        if record.get("source") != "earth-search" or not str(record.get("acquired_at") or "").startswith(day.isoformat()):
+        if record.get("source") != "earth-search" or not str(record.get("acquired_at") or "").startswith(
+            day.isoformat()
+        ):
             continue
         key = (record.get("tile", ""), record.get("band", ""))
         current = selected.get(key)
-        if current is None or (baseline_key(record.get("processing_baseline")), record.get("item_id", "")) > (baseline_key(current.get("processing_baseline")), current.get("item_id", "")):
+        if current is None or (baseline_key(record.get("processing_baseline")), record.get("item_id", "")) > (
+            baseline_key(current.get("processing_baseline")),
+            current.get("item_id", ""),
+        ):
             selected[key] = record
     for record in selected.values():
         if record.get("source") != "earth-search":
@@ -185,4 +186,13 @@ def tile_offsets(transform: rasterio.Affine, grid_x0: float, grid_y_top: float, 
     return int(round(row)), int(round(col))
 
 
-__all__ = ["Asset", "BANDS", "LedgerError", "assets_for_date", "imagery_dates", "load_ledger", "read_band", "tile_offsets"]
+__all__ = [
+    "Asset",
+    "BANDS",
+    "LedgerError",
+    "assets_for_date",
+    "imagery_dates",
+    "load_ledger",
+    "read_band",
+    "tile_offsets",
+]

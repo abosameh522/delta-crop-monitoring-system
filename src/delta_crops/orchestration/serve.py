@@ -1,14 +1,8 @@
-"""Serve the pipeline as one scheduled Prefect deployment.
+"""Serve the Prefect 3 lakehouse ELT and maintenance deployments.
 
-A served deployment needs a **real** Prefect server: on an ephemeral API Prefect
-skips the scheduler service, so interval schedules never fire
-(``prefect/runner/runner.py:383-386`` warns about exactly this). ``serve``
-therefore refuses to start without ``PREFECT_API_URL``; the compose ``server``
-service provides it, with SQLite state in ``PREFECT_HOME``.
-
-Re-registering on every container start is idempotent (Prefect upserts the
-deployment by name). The interval is re-anchored at registration, so the next
-run is at most five days after the last start; see ``docs/phase6b-docker.md``.
+Served deployments require a running Prefect server (``PREFECT_API_URL``)
+because an ephemeral API does not run the scheduler service. Re-registering on
+container start is idempotent (Prefect upserts each deployment by name).
 """
 
 from __future__ import annotations
@@ -16,14 +10,17 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from delta_crops.config import data_dir
-from delta_crops.orchestration.flow import scheduled_flow
+from delta_crops.orchestration.flow import lakehouse_elt_flow, lakehouse_maintenance_flow
 
-DEPLOYMENT_NAME = "delta-crops-scheduled"
+DEPLOYMENT_NAME = "scheduled-elt"
+MAINTENANCE_DEPLOYMENT_NAME = "weekly-maintenance"
 SCHEDULE_DAYS = 5
+MAINTENANCE_SCHEDULE_DAYS = 7
 GLOBAL_LIMIT = 1
 
 
@@ -38,11 +35,11 @@ def require_api_url() -> str:
     return api
 
 
-def deployment_options(data_root: str | Path | None = None,
-                       config_path: str | None = None) -> dict[str, Any]:
-    """Keyword arguments for ``scheduled_flow.serve``; pure, so tests can assert."""
-    from datetime import timedelta
-
+def deployment_options(
+    data_root: str | Path | None = None,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Keyword arguments for ``lakehouse_elt_flow.serve`` (deployment ``delta-crop-lakehouse/scheduled-elt``)."""
     return {
         "name": DEPLOYMENT_NAME,
         "interval": timedelta(days=SCHEDULE_DAYS),
@@ -53,30 +50,79 @@ def deployment_options(data_root: str | Path | None = None,
             "data_dir": str(data_root or data_dir()),
             "config_path": config_path,
         },
-        "tags": ["scheduled"],
+        "tags": ["scheduled", "elt"],
     }
 
 
-def serve(data_root: str | Path | None = None, config_path: str | None = None,
-          **overrides: Any) -> None:
-    """Register the deployment and block, running the five-day schedule."""
+def maintenance_deployment_options(
+    data_root: str | Path | None = None,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Keyword arguments for ``lakehouse_maintenance_flow.serve`` (``delta-crop-lakehouse/weekly-maintenance``)."""
+    return {
+        "name": MAINTENANCE_DEPLOYMENT_NAME,
+        "interval": timedelta(days=MAINTENANCE_SCHEDULE_DAYS),
+        "global_limit": GLOBAL_LIMIT,
+        "pause_on_shutdown": True,
+        "parameters": {
+            "data_dir": str(data_root or data_dir()),
+            "config_path": config_path,
+        },
+        "tags": ["scheduled", "maintenance"],
+    }
+
+
+def serve(
+    data_root: str | Path | None = None,
+    config_path: str | None = None,
+    *,
+    include_maintenance: bool = False,
+    **overrides: Any,
+) -> None:
+    """Register the ELT deployment (and optionally maintenance) and block on schedule."""
     api_url = require_api_url()
     options = deployment_options(data_root, config_path)
     options.update(overrides)
-    print(f"serving {options['name']} against {api_url}: every {SCHEDULE_DAYS} days, "
-          f"global_limit={options['global_limit']}, data_dir={options['parameters']['data_dir']}",
-          flush=True)
-    scheduled_flow.serve(**options)
+    if include_maintenance:
+        from prefect import serve as prefect_serve
+
+        maint_options = maintenance_deployment_options(data_root, config_path)
+        print(
+            f"serving {options['name']} (every {SCHEDULE_DAYS}d) and {maint_options['name']} "
+            f"(every {MAINTENANCE_SCHEDULE_DAYS}d) against {api_url}, "
+            f"data_dir={options['parameters']['data_dir']}",
+            flush=True,
+        )
+        prefect_serve(
+            lakehouse_elt_flow.to_deployment(**options),
+            lakehouse_maintenance_flow.to_deployment(**maint_options),
+        )
+        return
+
+    print(
+        f"serving {options['name']} against {api_url}: every {SCHEDULE_DAYS} days, "
+        f"global_limit={options['global_limit']}, data_dir={options['parameters']['data_dir']}",
+        flush=True,
+    )
+    lakehouse_elt_flow.serve(**options)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", default=None,
-                        help="data lake root (default: $DELTA_CROPS_DATA_DIR or ./data)")
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="data lake root (default: $DELTA_CROPS_DATA_DIR or ./data)",
+    )
     parser.add_argument("--config", default=None, help="AOI config path")
+    parser.add_argument(
+        "--with-maintenance",
+        action="store_true",
+        help="also register and serve the weekly-maintenance deployment",
+    )
     args = parser.parse_args(argv)
     try:
-        serve(args.data_dir, args.config)
+        serve(args.data_dir, args.config, include_maintenance=args.with_maintenance)
     except KeyboardInterrupt:
         print("stopped", file=sys.stderr)
     return 0
