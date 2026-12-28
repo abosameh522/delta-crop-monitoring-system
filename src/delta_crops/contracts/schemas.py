@@ -275,9 +275,7 @@ def _status_check(allowed: tuple[str, ...]) -> pda.Check:
     return pda.Check.isin(allowed, name=REASON_STATUS_NDVI_MISMATCH, error=REASON_STATUS_NDVI_MISMATCH)
 
 
-# ---------------------------------------------------------------------------
-# Bronze Layer
-# ---------------------------------------------------------------------------
+# Bronze layer
 
 BRONZE_INGESTION_LOG_ARROW = pa.schema(
     [
@@ -354,9 +352,7 @@ BRONZE_INGESTION_LOG_CONTRACT = _build_contract(
     date_column="acquired_at",
 )
 
-# ---------------------------------------------------------------------------
-# Silver Layer
-# ---------------------------------------------------------------------------
+# Silver layer
 
 SILVER_CELLS_ARROW = pa.schema(
     [
@@ -579,9 +575,7 @@ SILVER_ORBITS_CONTRACT = _build_contract(
     row_checks=((REASON_INVALID_DATE_RANGE, _date_year_matches_column("date", "year")),),
 )
 
-# ---------------------------------------------------------------------------
-# Gold Layer
-# ---------------------------------------------------------------------------
+# Gold layer
 
 GOLD_WEEKLY_NDVI_ARROW = pa.schema(
     [

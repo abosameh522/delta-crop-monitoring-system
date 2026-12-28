@@ -1,5 +1,8 @@
-# Secrets — never commit .env
+# Secrets - never commit .env
 .env
+
+# Coverage output
+.coverage
 
 # Virtual environment
 .venv/

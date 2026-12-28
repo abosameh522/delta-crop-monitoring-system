@@ -592,13 +592,9 @@ def _run_quarantine_probe(work_dir: Path, config: Config) -> dict[str, Any]:
 
     base = dict(clean_rows[0])
     corrupt_rows = [
-        # 1. NDVI out of bounds
         {**base, "cell_id": 900_001, "ndvi": 1.75},
-        # 2. Non-finite IEEE +Inf
         {**base, "cell_id": 900_002, "ndvi": float("inf")},
-        # 3. Invalid pixel counts (valid_pixels > total_pixels)
         {**base, "cell_id": 900_003, "valid_pixels": 120, "total_pixels": 100, "masked_pixels": 0},
-        # 4. Duplicate composite key matching clean_rows[0]
         dict(clean_rows[0]),
     ]
     probe_table = pa.Table.from_pylist(clean_rows + corrupt_rows, schema=SILVER_NDVI_ARROW)
@@ -676,9 +672,7 @@ def run_e2e(
         grid = _seed_worldcover_cache(root, config)
 
         with _prefect_context():
-            # ------------------------------------------------------------------
-            # 1. Slice 1: complete 2022 baseline + 2023 weeks 19-21
-            # ------------------------------------------------------------------
+            # Slice 1: complete 2022 baseline + 2023 weeks 19-21
             _stage_bronze_imagery_dates(root, grid, BASELINE_2022_DATES + SLICE_1_2023_DATES)
             _stage_bronze_weather(
                 root,
@@ -726,9 +720,7 @@ def run_e2e(
             slice1_ndvi_version = slice1_tables["silver/ndvi"]["version"]
             slice1_weather_gold_version = slice1_tables["gold/weekly_weather"]["version"]
 
-            # ------------------------------------------------------------------
-            # 2. Slice 2: non-overlapping 2023 week 22 dates + complete weather
-            # ------------------------------------------------------------------
+            # Slice 2: non-overlapping 2023 week 22 dates + complete weather
             _stage_bronze_imagery_dates(root, grid, SLICE_2_2023_DATES)
             _stage_bronze_weather(
                 root,
@@ -777,9 +769,7 @@ def run_e2e(
                 features_table_path(root), GOLD_CROP_STRESS_FEATURES_CONTRACT, year_filter=BASELINE_YEAR
             )
 
-            # ------------------------------------------------------------------
-            # 3. Replay Slice 1 (Run A) and Replay Slice 1 (Run B)
-            # ------------------------------------------------------------------
+            # Replay Slice 1 twice to verify idempotency
             replay_a_flow = e2e_lakehouse_slice_flow(
                 data_dir=str(root),
                 config_path=str(cfg_path),
@@ -810,9 +800,7 @@ def run_e2e(
                 dates_filter=set(SLICE_2_2023_DATES),
             )
 
-            # ------------------------------------------------------------------
-            # 4. Time Travel check (executed BEFORE VACUUM deletes older files)
-            # ------------------------------------------------------------------
+            # Time Travel must run before VACUUM deletes older files
             tt_ndvi_all = _table_snapshot(
                 ndvi_table_path(root),
                 SILVER_NDVI_CONTRACT,
@@ -833,15 +821,9 @@ def run_e2e(
                 version=slice1_weather_gold_version,
             )
 
-            # ------------------------------------------------------------------
-            # 5. Quarantine & Audit probe (isolated Parquet quarantine, clean lake)
-            # ------------------------------------------------------------------
             quarantine_probe = _run_quarantine_probe(root, config)
             post_quarantine_tables = _snapshot_all_tables(root)
 
-            # ------------------------------------------------------------------
-            # 6. Maintenance (OPTIMIZE + Z-ORDER + VACUUM + health summary)
-            # ------------------------------------------------------------------
             maint_result = lakehouse_maintenance_flow(
                 data_dir=str(root),
                 config_path=str(cfg_path),
@@ -851,9 +833,6 @@ def run_e2e(
             )
             post_maint_tables = _snapshot_all_tables(root)
 
-        # ----------------------------------------------------------------------
-        # 7. Audit tables & zero-sidecar verification
-        # ----------------------------------------------------------------------
         pipeline_runs = read_pipeline_runs(root).to_pylist()
         dq_audit_rows = read_dq_audit_log(root).to_pylist()
         sidecars = [str(p) for p in root.rglob("*.fingerprint.json")]

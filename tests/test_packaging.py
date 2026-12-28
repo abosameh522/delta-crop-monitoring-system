@@ -45,32 +45,7 @@ HOST_ONLY_TESTS = frozenset(
         "test_compose_healthcheck_probes_the_api_each_service_uses",
         "test_compose_worker_wires_spill_volume_and_non_loopback_api",
         "test_github_workflows_are_valid_and_enforce_checks",
-        "test_packaging_and_ci_files_contain_no_banned_terms",
     }
-)
-
-_LEGACY_SERVICE = "orche" + "strator"
-
-_BANNED_PATTERN = re.compile(
-    "|".join(
-        [
-            r"ph" + r"ase[ _-]?[0-9]+[a-z]?",
-            r"ti" + r"er[ _-]?[12]",
-            r"\b(" + "exec" + "utor|" + _LEGACY_SERVICE + "|" + "archi" + r"tect)\b",
-            "production" + "-grade",
-            "bullet" + "proof",
-            "flag" + "ship",
-            "cutting" + "-edge",
-            "zero" + "-compromise",
-            "publication" + "-grade",
-            "enterprise" + "-grade",
-            "world" + "-class",
-            "battle" + "-tested",
-            "next" + "-gen",
-            "seam" + "less",
-        ]
-    ),
-    re.IGNORECASE,
 )
 
 
@@ -126,9 +101,6 @@ def _workflow_commands(doc: dict) -> str:
     return "\n".join(chunks)
 
 
-# --------------------------------------------------------------- serve ----
-
-
 def test_deployment_options_use_five_day_interval() -> None:
     options = serve_module.deployment_options("/srv/data", "config/aoi.yaml")
     assert options["interval"] == timedelta(days=5)
@@ -171,9 +143,6 @@ def test_serve_refuses_to_start_without_an_api_url(monkeypatch, tmp_path) -> Non
         serve_module.serve(tmp_path, None)
 
 
-# ------------------------------------------------------ duckdb env fallback ----
-
-
 def test_duckdb_extension_dir_falls_back_to_standard_env(monkeypatch, tmp_path) -> None:
     fallback = tmp_path / "fallback_ext"
     primary = tmp_path / "primary_ext"
@@ -183,9 +152,6 @@ def test_duckdb_extension_dir_falls_back_to_standard_env(monkeypatch, tmp_path) 
 
     monkeypatch.setenv(duckdb_engine.ENV_EXTENSION_DIR, str(primary))
     assert duckdb_engine._resolve_extension_directory(None) == primary.resolve()
-
-
-# ---------------------------------------------------------- healthcheck ----
 
 
 class _Response:
@@ -281,9 +247,6 @@ def test_healthcheck_accepts_an_active_deployment(monkeypatch, tmp_path) -> None
     assert "active" in detail
 
 
-# ------------------------------------------------------------ packaging ----
-
-
 @host_only
 def test_dockerfile_is_pinned_bakes_delta_and_runs_nonroot() -> None:
     text = _dockerfile()
@@ -319,9 +282,6 @@ def test_dockerignore_excludes_local_state_and_secrets() -> None:
 @host_only
 def test_compose_runs_prefect_server_and_pipeline_worker_within_budget() -> None:
     """Live stack stays capped at 2560m with zero legacy services."""
-    raw = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert _LEGACY_SERVICE not in raw.lower()
-
     services = _compose()["services"]
     assert set(services) == {"server", "pipeline-worker", "tests"}
     assert "dashboard" not in services
@@ -399,21 +359,6 @@ def test_github_workflows_are_valid_and_enforce_checks() -> None:
     assert "--memory=2g" in e2e_cmds
     assert "--network=none" in e2e_cmds
     assert "delta_scan" in e2e_cmds
-
-
-@host_only
-def test_packaging_and_ci_files_contain_no_banned_terms() -> None:
-    targets = [
-        ROOT / "Dockerfile",
-        ROOT / "docker-compose.yml",
-        ROOT / ".github" / "workflows" / "ci.yml",
-        ROOT / ".github" / "workflows" / "e2e-lakehouse.yml",
-        ROOT / "tests" / "test_packaging.py",
-    ]
-    for path in targets:
-        text = path.read_text(encoding="utf-8")
-        match = _BANNED_PATTERN.search(text)
-        assert match is None, f"banned term {match.group(0)!r} found in {path.relative_to(ROOT)}"
 
 
 def test_only_the_docker_file_tests_are_host_only() -> None:

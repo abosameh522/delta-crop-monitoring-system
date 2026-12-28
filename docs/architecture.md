@@ -5,7 +5,7 @@
 This repository implements an out-of-core medallion lakehouse for multi-year satellite crop monitoring across the central Nile Delta, Egypt.
 
 - **Area of interest:** WGS84 bounding box `west: 30.86, south: 30.75, east: 31.36, north: 31.20` (~48.6 × 50.7 km around Tanta and El-Mahalla El-Kubra).
-- **Analysis grid:** EPSG:32636 (UTM zone 36N) at 100 m resolution — 487 × 508 envelope, 239,304 kept cells, 194,778 cropland cells derived from ESA WorldCover 10 m 2021 v200.
+- **Analysis grid:** EPSG:32636 (UTM zone 36N) at 100 m resolution (487 × 508 envelope, 239,304 kept cells, 194,778 cropland cells derived from ESA WorldCover 10 m 2021 v200).
 - **Temporal scope:** Summer growing window (`May 1 – Sep 30`) across 2019–2024, covering 352 Sentinel-2 L2A acquisition dates, 84,235,008 Silver cell-date rows, 28,716,480 Gold cell-week rows per cell-level table, and 120 Gold weekly weather rows.
 - **Design boundary:** Pure data engineering runtime with zero JVM / Spark dependency, no embedded ML training pipeline, and no bundled web UI. Gold terminates in contract-enforced analytical and geospatial feature marts consumable by any downstream SQL, BI, or ML workload.
 

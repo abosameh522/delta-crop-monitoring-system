@@ -2,7 +2,6 @@
 # Two shipped targets: `runtime` (default) and `test` (adds dev dependencies).
 # The runtime image never carries test code or dev tools.
 
-# ---------------------------------------------------------------- base ----
 FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7 AS base
 
 # Host uid/gid so the container user owns bind-mounted data/ and .prefect/.
@@ -30,7 +29,6 @@ RUN groupadd --gid "${GID}" app \
 
 WORKDIR /app
 
-# ------------------------------------------------------------- runtime ----
 FROM base AS runtime
 
 # Install locked dependencies before copying source so edits reuse this layer.
@@ -69,7 +67,6 @@ HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
 # No ENTRYPOINT so `docker compose run ... python -m ...` reaches venv python directly.
 CMD ["python", "-m", "delta_crops.orchestration.serve"]
 
-# ---------------------------------------------------------------- test ----
 # Dev dependencies live only in this stage; the runtime image has no pytest/ruff.
 FROM runtime AS test
 

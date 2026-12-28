@@ -22,9 +22,7 @@ from delta_crops.transform.reflectance import (
 )
 
 
-# --------------------------------------------------------------------------- #
 # Reflectance and NDVI
-# --------------------------------------------------------------------------- #
 def test_to_reflectance_is_scale_only():
     dn = np.array([[0, 1000, 10000]], dtype="uint16")
     assert np.allclose(to_reflectance(dn), dn.astype("float32") * REFLECTANCE_SCALE)
@@ -61,9 +59,7 @@ def test_ndvi_with_mask_keeps_kept_classes_only():
     assert np.allclose(ndvi[0, :3], 0.5)
 
 
-# --------------------------------------------------------------------------- #
 # Cell aggregation
-# --------------------------------------------------------------------------- #
 def _tiny_grid() -> Grid:
     """2x2 cells of 100 m -> 20x20 pixels at 10 m."""
     return Grid(x0=0.0, y0=0.0, ncols=2, nrows=2, cell_size_m=100)
@@ -107,9 +103,7 @@ def test_aggregate_canvas_counts_only_in_aoi_pixels_in_masked_pct():
     assert out["masked_pct"][0] == pytest.approx(0.0)
 
 
-# --------------------------------------------------------------------------- #
 # Tile merge
-# --------------------------------------------------------------------------- #
 def test_merge_block_first_valid_pixel_wins():
     canvas = np.full((10, 10), np.nan, dtype="float32")
     claimed = np.zeros((10, 10), dtype=bool)
@@ -138,9 +132,7 @@ def test_merge_block_respects_placed_offset_and_aoi_mask():
     assert np.isnan(canvas[5:, :]).all()
 
 
-# --------------------------------------------------------------------------- #
 # Config and file layout
-# --------------------------------------------------------------------------- #
 def test_config_mask_set_is_the_documented_one():
     config = load_config()
     assert config.silver.min_valid_fraction == 0.5
@@ -166,9 +158,7 @@ def test_is_valid_output_rejects_wrong_row_count(tmp_path):
     assert not silver.is_valid_output(tmp_path / "missing.parquet", 3)
 
 
-# --------------------------------------------------------------------------- #
 # Cross-era stable target (Test 7): frozen within-orbit rule (D-035)
-# --------------------------------------------------------------------------- #
 def _qualifies(row: dict, rule: dict) -> bool:
     """Require the configured valid fraction and an allowed tile combination."""
     tiles = set(row["tile_mix"].split("+"))
@@ -337,9 +327,7 @@ def test_stable_target_keeps_failing_eligible_orbit():
     assert results[0]["passes"] and not results[1]["passes"]
 
 
-# --------------------------------------------------------------------------- #
 # Delta Lake Silver layer: zones, 5 km blocks, partitioned replaceWhere, quarantine
-# --------------------------------------------------------------------------- #
 def test_cell_zones_and_block_5km_ids_are_deterministic():
     from delta_crops.transform.grid import cell_block_5km_ids, cell_zones
 

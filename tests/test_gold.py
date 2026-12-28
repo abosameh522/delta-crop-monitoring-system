@@ -531,7 +531,7 @@ def test_crop_stress_features_and_regional_summary_sql_marts(tmp_path: Path) -> 
     assert len(read_dq_audit_log(root, dataset="gold/regional_seasonal_summary").to_pylist()) == len(YEARS)
 
 
-# ─── as_of helper: complete vs in-progress seasons, no wall clock ───
+# as_of helper: complete vs in-progress seasons, no wall clock
 
 
 def _trim_weather_after(root: Path, year: int, last_day: date) -> None:
@@ -754,7 +754,7 @@ def test_baseline_with_fewer_than_three_complete_years_gives_no_baseline(tmp_pat
     assert row["anomaly"] is None
 
 
-# ─── Delta commit-metadata input change detection (zero sidecars) ───
+# Delta commit-metadata input change detection (zero sidecars)
 
 
 def test_silver_change_rebuilds_only_changed_weekly_and_dependent_anomalies(

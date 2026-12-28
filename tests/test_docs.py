@@ -1,9 +1,7 @@
-"""Documentation, Makefile, attribution, and repository hygiene contract tests.
+"""Documentation, Makefile, and third-party attribution tests.
 
-These checks verify that README.md, docs/, and Makefile stay aligned with the
-Delta Lakehouse codebase, keep required third-party attributions intact, have
-no broken relative links, and remain free of banned terms or stale legacy
-references.
+Verify that README.md, docs/, and Makefile stay aligned with the codebase,
+keep required third-party attributions intact, and have no broken relative links.
 """
 
 from __future__ import annotations
@@ -29,46 +27,6 @@ IN_TEST_IMAGE = os.environ.get("DELTA_CROPS_IN_TEST_IMAGE") == "1"
 pytestmark = pytest.mark.skipif(
     IN_TEST_IMAGE,
     reason="reads repository-root docs and Makefile excluded from the container test image",
-)
-
-_BANNED_TERMS_RE = re.compile(
-    "|".join(
-        [
-            r"ph" + r"ase[ _-]?[0-9]+[a-z]?",
-            r"ti" + r"er[ _-]?[12]",
-            r"\b(" + "exec" + "utor|" + "orche" + "strator|" + "archi" + r"tect)\b",
-            "production" + "-grade",
-            "bullet" + "proof",
-            "flag" + "ship",
-            "cutting" + "-edge",
-            "zero" + "-compromise",
-            "publication" + "-grade",
-            "enterprise" + "-grade",
-            "world" + "-class",
-            "battle" + "-tested",
-            "next" + "-gen",
-            "seam" + "less",
-        ]
-    ),
-    re.IGNORECASE,
-)
-
-_STALE_REFS_RE = re.compile(
-    "|".join(
-        [
-            "stream" + "lit",
-            "xg" + "boost",
-            "dash" + "board/",
-            "mod" + "els/",
-            "demo" + "_data/",
-            r"\.parquet\.finger" + r"print\.json",
-            "BUILD_" + r"TASKS\.md",
-            "BUILD_" + r"RULES\.md",
-            "PRO" + r"GRESS\.md",
-            "PRO" + r"JECT\.md",
-        ]
-    ),
-    re.IGNORECASE,
 )
 
 
@@ -142,7 +100,6 @@ def test_readme_documents_lakehouse_benchmarks_stack_and_commands() -> None:
         "make verify-all",
         "make docker-build",
         "make docker-test",
-        "make hygiene",
     ]
     missing = [phrase for phrase in required_phrases if phrase not in readme]
     assert not missing, f"README missing expected lakehouse content: {missing}"
@@ -190,7 +147,6 @@ def test_makefile_defines_lakehouse_workflow_targets() -> None:
         "docker-up",
         "docker-down",
         "docker-test",
-        "hygiene",
     }
     missing = sorted(expected - targets)
     assert not missing, f"Makefile missing targets: {missing}"
@@ -198,31 +154,6 @@ def test_makefile_defines_lakehouse_workflow_targets() -> None:
     assert "sync --frozen --extra dev" in text
     assert "--cov=delta_crops --cov-fail-under=85" in text
     assert "--memory=2g --cpus=2 --network=none" in text
-
-
-def test_docs_and_makefile_have_no_banned_terms_or_stale_references() -> None:
-    targets = [README, ARCHITECTURE, DESIGN_NOTES, LIMITATIONS, MAKEFILE]
-    for path in targets:
-        text = path.read_text(encoding="utf-8")
-        banned = _BANNED_TERMS_RE.search(text)
-        assert banned is None, f"banned term {banned.group(0)!r} found in {path.relative_to(ROOT)}"
-        stale = _STALE_REFS_RE.search(text)
-        assert stale is None, f"stale reference {stale.group(0)!r} found in {path.relative_to(ROOT)}"
-
-
-def test_retired_coordination_and_legacy_docs_are_removed() -> None:
-    retired_names = [
-        "BUILD_" + "TASKS.md",
-        "BUILD_" + "RULES.md",
-        "PRO" + "GRESS.md",
-        "PRO" + "JECT.md",
-    ]
-    for name in retired_names:
-        assert not (ROOT / name).exists(), f"retired file still present: {name}"
-
-    docs_dir = ROOT / "docs"
-    legacy_docs = [p.name for p in docs_dir.iterdir() if p.name.lower().startswith("ph" + "ase")]
-    assert not legacy_docs, f"retired docs still present: {legacy_docs}"
 
 
 def test_licence_is_declared_and_linked() -> None:

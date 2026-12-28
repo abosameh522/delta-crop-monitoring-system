@@ -53,7 +53,7 @@ def _patch_transform_prerequisites(monkeypatch):
     return transform_cli
 
 
-# ─── Exit-code mapping: real main(argv) with the underlying function patched ───
+# Exit-code mapping: real main(argv) with the underlying function patched
 
 
 def test_ingestion_transient_exception_maps_to_3(monkeypatch, tmp_path):
@@ -172,7 +172,7 @@ def test_gold_weekly_gate_failure_maps_to_11(monkeypatch, tmp_path):
     assert gold_cli.main(["--data-dir", str(tmp_path), "build"]) == 11
 
 
-# ─── Core logic ───
+# Core logic
 
 
 def test_assets_for_date_selects_highest_baseline_then_item_id(tmp_path):
@@ -253,7 +253,7 @@ def test_scheduled_run_without_in_progress_year_is_logged_noop():
     assert result["status"] == "no_op"
 
 
-# ─── Delta commit-metadata input hash checks ───
+# Delta commit-metadata input hash checks
 
 
 def test_silver_input_hash_changes_when_selected_asset_changes(tmp_path):
@@ -339,7 +339,7 @@ def test_task_retry_mapping_does_not_retry_code_10_or_other_codes():
     assert retry_codes().isdisjoint({0, 1, 2, 4, 10, 11})
 
 
-# ─── Helper-level only: these test to_exit_code(), not a CLI main() ───
+# Helper-level only: these test to_exit_code(), not a CLI main()
 
 
 def test_to_exit_code_quality_failure():
@@ -374,7 +374,7 @@ def test_gold_regression_except_is_identical_in_both_directions():
     assert run_regression(Path("data/_regression/gold_before"), Path("data"))
 
 
-# ─── Silver Delta commit-metadata build behavior tests ───
+# Silver Delta commit-metadata build behavior tests
 
 
 def _setup_test_silver_build(tmp_path, monkeypatch):
@@ -599,13 +599,12 @@ def test_silver_delta_input_change_rebuilds_only_changed_date(tmp_path, monkeypa
     assert summary2["built"] == 0
 
 
-# ─── Fast unit test of the comparison function on tiny fixtures ───
+# Fast unit test of the comparison function on tiny fixtures
 
 
 def test_gold_regression_comparison_function_identical(tmp_path):
     """The comparison logic itself: identical tables -> 0 diffs."""
     con = duckdb.connect()
-    # Create identical tiny tables
     t1 = pa.Table.from_pylist([{"a": 1, "b": "x"}, {"a": 2, "b": "y"}])
     t2 = pa.Table.from_pylist([{"a": 1, "b": "x"}, {"a": 2, "b": "y"}])
     p1 = tmp_path / "t1.parquet"

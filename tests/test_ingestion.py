@@ -366,7 +366,7 @@ def _days(start: date, end: date):
         day = day.fromordinal(day.toordinal() + 1)
 
 
-# ─── RasterioIOError retry policy, no broad wrapping ───
+# RasterioIOError retry policy, no broad wrapping
 
 CONFIG = load_config()
 
@@ -544,7 +544,7 @@ def test_scheduled_rerun_skips_from_ledger_and_size_without_downloading(tmp_path
     assert calls == []
 
 
-# ─── Partial weather for an in-progress season ───
+# Partial weather for an in-progress season
 
 
 def test_in_progress_weather_partial_is_stored_and_non_blocking(tmp_path, monkeypatch):
